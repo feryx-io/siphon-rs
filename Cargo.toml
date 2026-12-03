@@ -54,7 +54,7 @@ siphon-auth = { path = "crates/sip-auth", version = "0.4.0" }
 siphon-registrar = { path = "crates/sip-registrar", version = "0.3.2" }
 siphon-proxy = { path = "crates/sip-proxy", version = "0.3.0" }
 siphon-uas = { path = "crates/sip-uas", version = "0.5.2" }
-siphon-uac = { path = "crates/sip-uac", version = "0.9.6" }
+siphon-uac = { path = "crates/sip-uac", version = "0.10.0" }
 siphon-sdp = { path = "crates/sip-sdp", version = "0.3.2" }
 siphon-observe = { path = "crates/sip-observe", version = "0.3.0" }
 siphon-hep = { path = "crates/sip-hep", version = "0.1.0" }

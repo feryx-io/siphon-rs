@@ -294,6 +294,12 @@ pub struct InviteOptions {
     /// `tls_server_name` or, failing that, the Request-URI's host
     /// (RFC 5922 §4), not its IP.
     pub destination: Option<siphon_dns::DnsTarget>,
+    /// The digest username and password a 401 or 407 to this INVITE is
+    /// answered with, over the agent's `CredentialProvider`: an account
+    /// that is the callee's own (a carrier trunk's), which a realm alone
+    /// cannot tell apart from another account at the same carrier. Only the
+    /// integrated client honours it.
+    pub credentials: Option<(String, String)>,
 }
 
 impl InviteOptions {
@@ -3916,6 +3922,7 @@ mod tests {
             extra_headers: extra,
             from: Some(SipUri::parse("sip:+15185550100@example.com").unwrap()),
             destination: None,
+            credentials: None,
         };
         let invite = uac.create_invite_with_options(&target, &options).unwrap();
         assert!(invite

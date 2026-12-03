@@ -7,13 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-03] — workspace release
+
+Crate versions in this release: siphon-uac 0.10.0. Every other crate is
+unchanged: siphon-core 0.7.8, siphon-parse 0.4.0, siphon-transport 0.8.0,
+siphon-transaction 0.9.1, siphon-dns 0.3.0, siphon-dialog 0.4.0, siphon-auth
+0.4.0, siphon-identity 0.3.0, siphon-registrar 0.3.2, siphon-proxy 0.3.0,
+siphon-uas 0.5.2, siphon-sdp 0.3.2, siphon-observe 0.3.0, siphon-testkit
+0.1.1, siphon-ratelimit 0.3.0, siphon-hep 0.1.0, siphond 0.7.3.
+
+**Breaking changes:** `InviteOptions` has a new public field, so a struct
+literal that names every field needs `credentials: None` (or
+`..Default::default()`).
+
+### Added
+
+- **siphon-uac 0.10.0**: `InviteOptions::credentials`, the digest username
+  and password a 401 or 407 to that INVITE is answered with, over the
+  agent's `CredentialProvider`, on every authenticated retry. A
+  `CredentialProvider` is asked by realm alone, and two accounts at one
+  carrier share its realm: FCP's trunks each have their own account at
+  Twilio or Telnyx, and each INVITE now answers with its own trunk's.
+
 ### Changed
 
 - Manifest tidy-up, with no code change and no crate bumped; it reaches
-  crates.io with each crate's next release. Unused dependencies are gone:
-  `serde` from siphon-core, `serde` and `tracing` from siphon-parse, `tokio`
-  from siphon-ratelimit and `sha1` from siphon-uac. `homepage` is dropped
-  everywhere, since it only repeated `repository`.
+  crates.io with each crate's next release (siphon-uac's is this one).
+  Unused dependencies are gone: `serde` from siphon-core, `serde` and
+  `tracing` from siphon-parse, `tokio` from siphon-ratelimit and `sha1` from
+  siphon-uac. `homepage` is dropped everywhere, since it only repeated
+  `repository`.
 
 ## [2026-11-25] — workspace release
 

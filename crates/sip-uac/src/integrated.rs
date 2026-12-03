@@ -101,6 +101,16 @@ pub trait SdpAnswerGenerator: Send + Sync {
     ) -> Result<SessionDescription>;
 }
 
+/// What a new INVITE carries beyond its request and target, from
+/// [`InviteOptions`]: a last look at the request, where it goes, and the
+/// credentials its challenge is answered with.
+#[derive(Default)]
+struct NewInvite {
+    filter: Option<crate::RequestFilter>,
+    destination: Option<DnsTarget>,
+    credentials: Option<(String, String)>,
+}
+
 /// Configuration for IntegratedUAC behavior.
 #[derive(Clone)]
 pub struct UACConfig {
@@ -1995,8 +2005,11 @@ impl IntegratedUAC {
             target_uri,
             request,
             None,
-            options.filter,
-            destination,
+            NewInvite {
+                filter: options.filter,
+                destination,
+                credentials: options.credentials,
+            },
         )
         .await
     }
@@ -2046,8 +2059,11 @@ impl IntegratedUAC {
             target_uri,
             request,
             Some(flow),
-            options.filter,
-            None,
+            NewInvite {
+                filter: options.filter,
+                destination: None,
+                credentials: options.credentials,
+            },
         )
         .await
     }
@@ -2086,7 +2102,7 @@ impl IntegratedUAC {
         request: Request,
         flow: Option<Flow>,
     ) -> Result<CallHandle> {
-        self.send_new_invite_filtered(target, target_uri, request, flow, None, None)
+        self.send_new_invite_filtered(target, target_uri, request, flow, NewInvite::default())
             .await
     }
 
@@ -2100,9 +2116,13 @@ impl IntegratedUAC {
         target_uri: SipUri,
         mut request: Request,
         flow: Option<Flow>,
-        filter: Option<crate::RequestFilter>,
-        destination: Option<DnsTarget>,
+        extras: NewInvite,
     ) -> Result<CallHandle> {
+        let NewInvite {
+            filter,
+            destination,
+            credentials,
+        } = extras;
         // The INVITE's transaction PRACKs every reliable provisional
         // (RFC 3262), so the INVITE says so: without it a callee may not
         // send one, and one that needs to refuses the call (421). Not for a
@@ -2219,6 +2239,7 @@ impl IntegratedUAC {
             ctx: ctx.clone(),
             auto_retry_auth: self.config.auto_retry_auth,
             auth_attempt: 0,
+            credentials,
             live_request: live_request.clone(),
             transaction_manager: self.transaction_manager.clone(),
             dispatcher: self.transport_dispatcher.clone(),
@@ -3150,6 +3171,7 @@ impl IntegratedUAC {
             ctx: ctx.clone(),
             auto_retry_auth: self.config.auto_retry_auth,
             auth_attempt: 0,
+            credentials: None,
             live_request: live_request.clone(),
             transaction_manager: self.transaction_manager.clone(),
             dispatcher: self.transport_dispatcher.clone(),
@@ -3238,6 +3260,7 @@ impl IntegratedUAC {
             ctx: ctx.clone(),
             auto_retry_auth: self.config.auto_retry_auth,
             auth_attempt: 0,
+            credentials: None,
             live_request: live_request.clone(),
             transaction_manager: self.transaction_manager.clone(),
             dispatcher: self.transport_dispatcher.clone(),
@@ -3630,6 +3653,9 @@ struct InviteTransactionUser {
     /// Which auth attempt this transaction represents (0 = original
     /// INVITE, incremented per authenticated retry).
     auth_attempt: u32,
+    /// The INVITE's own credentials ([`InviteOptions::credentials`]),
+    /// answering a challenge over the agent's provider.
+    credentials: Option<(String, String)>,
     /// The live attempt's request, shared with the CallHandle so CANCEL
     /// targets the current transaction after an auth retry.
     live_request: Arc<RwLock<Arc<Request>>>,
@@ -3849,8 +3875,13 @@ impl InviteTransactionUser {
     /// so the caller's `CallHandle` transparently observes the retry.
     async fn retry_invite_with_auth(&self, challenge: &Response) -> Result<()> {
         let realm = extract_realm(challenge);
-        let creds = match (&self.config.credential_provider, realm.as_deref()) {
-            (Some(provider), Some(realm)) => provider.credentials(realm).await,
+        let creds = match (
+            &self.credentials,
+            &self.config.credential_provider,
+            realm.as_deref(),
+        ) {
+            (Some(own), _, _) => Some(own.clone()),
+            (None, Some(provider), Some(realm)) => provider.credentials(realm).await,
             _ => None,
         };
 
@@ -3877,6 +3908,7 @@ impl InviteTransactionUser {
             ctx: self.ctx.clone(),
             auto_retry_auth: self.auto_retry_auth,
             auth_attempt: self.auth_attempt + 1,
+            credentials: self.credentials.clone(),
             live_request: self.live_request.clone(),
             transaction_manager: self.transaction_manager.clone(),
             dispatcher: self.dispatcher.clone(),
@@ -7025,6 +7057,73 @@ mod tests {
         .await;
         assert_eq!(invite2.headers().get("CSeq"), Some("2 INVITE"));
         assert!(invite2.headers().get("Proxy-Authorization").is_none());
+    }
+
+    /// An INVITE given its own credentials answers a challenge with them,
+    /// not the agent's: a carrier trunk's account, which a realm alone
+    /// cannot tell apart from another account at the same carrier.
+    #[tokio::test]
+    async fn an_invites_own_credentials_answer_its_challenge() {
+        let dispatcher = Arc::new(CapturingDispatcher::default());
+        let manager = Arc::new(TransactionManager::new(dispatcher.clone()));
+        let uac = auth_test_uac(dispatcher.clone(), manager.clone(), None);
+
+        let _call = uac
+            .invite_with_options(
+                "sip:+15125550100@127.0.0.1:5060",
+                InviteOptions {
+                    credentials: Some(("fcpabc123".into(), "trunk-secret".into())),
+                    ..InviteOptions::with_sdp(Some("v=0\r\n"))
+                },
+            )
+            .await
+            .unwrap();
+        let invite1 = wait_for_request(&dispatcher, |r| r.method() == &Method::Invite).await;
+        manager
+            .receive_response(challenge_response(&invite1, 407))
+            .await;
+        let invite2 = wait_for_request(&dispatcher, |r| {
+            r.method() == &Method::Invite && r.headers().get("Proxy-Authorization").is_some()
+        })
+        .await;
+        let auth = invite2.headers().get("Proxy-Authorization").unwrap();
+        assert!(auth.contains("username=\"fcpabc123\""), "{auth}");
+
+        // A second challenge is answered with them again.
+        manager
+            .receive_response(challenge_response(&invite2, 407))
+            .await;
+        let invite3 = wait_for_request(&dispatcher, |r| {
+            r.method() == &Method::Invite && r.headers().get("CSeq") == Some("3 INVITE")
+        })
+        .await;
+        let auth = invite3.headers().get("Proxy-Authorization").unwrap();
+        assert!(auth.contains("username=\"fcpabc123\""), "{auth}");
+
+        // Without them, the agent's own answer as before.
+        let _call = uac
+            .invite("sip:9196@127.0.0.1:5060", Some("v=0\r\n"))
+            .await
+            .unwrap();
+        let other = wait_for_request(&dispatcher, |r| {
+            r.method() == &Method::Invite
+                && r.headers().get("Call-ID") != invite1.headers().get("Call-ID")
+        })
+        .await;
+        manager
+            .receive_response(challenge_response(&other, 407))
+            .await;
+        let retried = wait_for_request(&dispatcher, |r| {
+            r.method() == &Method::Invite
+                && r.headers().get("Call-ID") == other.headers().get("Call-ID")
+                && r.headers().get("Proxy-Authorization").is_some()
+        })
+        .await;
+        assert!(retried
+            .headers()
+            .get("Proxy-Authorization")
+            .unwrap()
+            .contains("username=\"alice\""));
     }
 
     /// Delayed-offer INVITEs retry with the body they originally had:
