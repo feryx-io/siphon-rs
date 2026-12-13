@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-13.2] — workspace release
+
+Crate versions in this release: siphon-ratelimit 0.4.1, siphon-transport
+0.9.1. Every other crate is unchanged: siphon-core 0.7.9, siphon-parse 0.4.0,
+siphon-transaction 0.9.1, siphon-dns 0.3.0, siphon-dialog 0.4.0, siphon-auth
+0.4.0, siphon-identity 0.3.0, siphon-registrar 0.3.2, siphon-proxy 0.3.0,
+siphon-uac 0.10.0, siphon-uas 0.5.2, siphon-sdp 0.3.2, siphon-observe 0.3.0,
+siphon-testkit 0.1.1, siphon-hep 0.1.0, siphond 0.7.3.
+
+### Added
+
+- siphon-ratelimit 0.4.1: how many keys a limiter tracks at once is
+  settable while it runs (`RateLimiter::set_max_tracked_keys`,
+  `RateLimiterSet::set_max_tracked_keys`, `max_tracked_keys`). It was fixed
+  at 100,000, now `DEFAULT_MAX_TRACKED_KEYS` and still the default: a busy
+  edge scanned from many addresses refused every new source past it.
+- siphon-transport 0.9.1: `set_ingress_tracked_sources` sets how many
+  sources the per-source UDP and stream ingress limits track, at any time.
+
 ## [2026-12-13.1] — workspace release
 
 Crate versions in this release: siphon-core 0.7.9. Every other crate is

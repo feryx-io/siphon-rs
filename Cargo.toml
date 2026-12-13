@@ -46,7 +46,7 @@ httpdate = "1.0"
 # version means updating its line here too (see RELEASING.md).
 siphon-core = { path = "crates/sip-core", version = "0.7.9" }
 siphon-parse = { path = "crates/sip-parse", version = "0.4.0" }
-siphon-transport = { path = "crates/sip-transport", version = "0.9.0" }
+siphon-transport = { path = "crates/sip-transport", version = "0.9.1" }
 siphon-transaction = { path = "crates/sip-transaction", version = "0.9.1" }
 siphon-dns = { path = "crates/sip-dns", version = "0.3.0" }
 siphon-dialog = { path = "crates/sip-dialog", version = "0.4.0" }
@@ -58,7 +58,7 @@ siphon-uac = { path = "crates/sip-uac", version = "0.10.0" }
 siphon-sdp = { path = "crates/sip-sdp", version = "0.3.2" }
 siphon-observe = { path = "crates/sip-observe", version = "0.3.0" }
 siphon-hep = { path = "crates/sip-hep", version = "0.1.0" }
-siphon-ratelimit = { path = "crates/sip-ratelimit", version = "0.4.0" }
+siphon-ratelimit = { path = "crates/sip-ratelimit", version = "0.4.1" }
 
 # hep-rs lives in its own repo (github.com/feryx-io/hep-rs) and is taken from
 # crates.io.

@@ -500,6 +500,31 @@ fn default_ingress_rate_config(per_sec: u32) -> RateLimitConfig {
 static UDP_RATE_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
 static STREAM_RATE_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
 
+/// How many sources each ingress limiter tracks at once
+/// ([`set_ingress_tracked_sources`]).
+static INGRESS_TRACKED_SOURCES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(siphon_ratelimit::DEFAULT_MAX_TRACKED_KEYS);
+
+fn ingress_limiter(config: RateLimitConfig) -> RateLimiter {
+    let limiter = RateLimiter::new(config);
+    limiter
+        .set_max_tracked_keys(INGRESS_TRACKED_SOURCES.load(std::sync::atomic::Ordering::Relaxed));
+    limiter
+}
+
+/// How many source addresses the per-source ingress limits (UDP and
+/// stream) track at once; a new source past it is dropped until idle ones
+/// are pruned. Default [`siphon_ratelimit::DEFAULT_MAX_TRACKED_KEYS`]. May
+/// be called at any time, before or after the limiters are in use.
+pub fn set_ingress_tracked_sources(max: usize) {
+    INGRESS_TRACKED_SOURCES.store(max.max(1), std::sync::atomic::Ordering::Relaxed);
+    for limiter in [&UDP_RATE_LIMITER, &STREAM_RATE_LIMITER] {
+        if let Some(limiter) = limiter.get() {
+            limiter.set_max_tracked_keys(max);
+        }
+    }
+}
+
 /// Configures the per-source UDP ingress rate limit (default: 200
 /// packets/sec with an equal burst). Use `RateLimitConfig::disabled()`
 /// to turn the limiter off entirely.
@@ -507,7 +532,7 @@ static STREAM_RATE_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLo
 /// Must be called before the first UDP packet is received; returns
 /// `false` (and changes nothing) if the limiter is already in use.
 pub fn set_udp_rate_limit(config: RateLimitConfig) -> bool {
-    UDP_RATE_LIMITER.set(RateLimiter::new(config)).is_ok()
+    UDP_RATE_LIMITER.set(ingress_limiter(config)).is_ok()
 }
 
 /// Configures the per-source stream (TCP/TLS/WS) frame rate limit
@@ -517,7 +542,7 @@ pub fn set_udp_rate_limit(config: RateLimitConfig) -> bool {
 /// Must be called before the first stream frame is received; returns
 /// `false` (and changes nothing) if the limiter is already in use.
 pub fn set_stream_rate_limit(config: RateLimitConfig) -> bool {
-    STREAM_RATE_LIMITER.set(RateLimiter::new(config)).is_ok()
+    STREAM_RATE_LIMITER.set(ingress_limiter(config)).is_ok()
 }
 
 /// Sets the per-source UDP ingress rate limit, or replaces it while it is
@@ -534,7 +559,7 @@ pub fn update_stream_rate_limit(config: RateLimitConfig) {
 }
 
 fn replace_rate_limit(limiter: &std::sync::OnceLock<RateLimiter>, config: RateLimitConfig) {
-    if let Err(unused) = limiter.set(RateLimiter::new(config.clone())) {
+    if let Err(unused) = limiter.set(ingress_limiter(config.clone())) {
         drop(unused);
         if let Some(limiter) = limiter.get() {
             limiter.set_config(config);
@@ -615,13 +640,12 @@ fn admit_by_rate(limiter: &RateLimiter, peer: SocketAddr) -> bool {
 
 fn udp_rate_limiter() -> &'static RateLimiter {
     UDP_RATE_LIMITER
-        .get_or_init(|| RateLimiter::new(default_ingress_rate_config(DEFAULT_UDP_RATE_LIMIT_PPS)))
+        .get_or_init(|| ingress_limiter(default_ingress_rate_config(DEFAULT_UDP_RATE_LIMIT_PPS)))
 }
 
 fn stream_rate_limiter() -> &'static RateLimiter {
-    STREAM_RATE_LIMITER.get_or_init(|| {
-        RateLimiter::new(default_ingress_rate_config(DEFAULT_STREAM_RATE_LIMIT_FPS))
-    })
+    STREAM_RATE_LIMITER
+        .get_or_init(|| ingress_limiter(default_ingress_rate_config(DEFAULT_STREAM_RATE_LIMIT_FPS)))
 }
 
 /// How often, per source IP, a rate-limit warning may be logged.
@@ -2405,6 +2429,22 @@ fn ws_origin_error_response() -> tungstenite::handshake::server::ErrorResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sources_tracked_are_set_on_the_ingress_limiters_in_use() {
+        // Above the default, so other tests' traffic is never refused.
+        let _ = udp_rate_limiter();
+        set_ingress_tracked_sources(123_456);
+        assert_eq!(udp_rate_limiter().max_tracked_keys(), 123_456);
+        assert_eq!(stream_rate_limiter().max_tracked_keys(), 123_456);
+        update_udp_rate_limit(RateLimitConfig::new(200, 1).unwrap());
+        assert_eq!(
+            udp_rate_limiter().max_tracked_keys(),
+            123_456,
+            "kept on a new config"
+        );
+        set_ingress_tracked_sources(siphon_ratelimit::DEFAULT_MAX_TRACKED_KEYS);
+    }
+
     #[test]
     fn the_stream_limit_is_replaced_while_in_use() {
         use std::net::{IpAddr, Ipv4Addr};
