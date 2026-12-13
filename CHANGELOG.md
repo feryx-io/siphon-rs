@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RateLimiterSet::set_max_tracked_keys`, `max_tracked_keys`). It was fixed
   at 100,000, now `DEFAULT_MAX_TRACKED_KEYS` and still the default: a busy
   edge scanned from many addresses refused every new source past it.
+- siphon-transport 0.9.1: `set_ingress_tracked_sources` sets how many
+  sources the per-source UDP and stream ingress limits track, at any time.
 
 ## [2026-12-13.1] — workspace release
 
