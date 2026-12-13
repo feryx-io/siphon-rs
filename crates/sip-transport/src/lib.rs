@@ -520,6 +520,28 @@ pub fn set_stream_rate_limit(config: RateLimitConfig) -> bool {
     STREAM_RATE_LIMITER.set(RateLimiter::new(config)).is_ok()
 }
 
+/// Sets the per-source UDP ingress rate limit, or replaces it while it is
+/// in use: the next packet from each source is judged by `config`.
+pub fn update_udp_rate_limit(config: RateLimitConfig) {
+    replace_rate_limit(&UDP_RATE_LIMITER, config);
+}
+
+/// Sets the per-source stream (TCP/TLS/WS) frame rate limit, or replaces
+/// it while it is in use: the next frame from each source is judged by
+/// `config`.
+pub fn update_stream_rate_limit(config: RateLimitConfig) {
+    replace_rate_limit(&STREAM_RATE_LIMITER, config);
+}
+
+fn replace_rate_limit(limiter: &std::sync::OnceLock<RateLimiter>, config: RateLimitConfig) {
+    if let Err(unused) = limiter.set(RateLimiter::new(config.clone())) {
+        drop(unused);
+        if let Some(limiter) = limiter.get() {
+            limiter.set_config(config);
+        }
+    }
+}
+
 /// Decides whether a source address is exempt from the per-source ingress
 /// limits: a peer that carries many parties' traffic by design (an SBC in
 /// front of this node, a carrier trunk, another node of a cluster), whose
@@ -2383,6 +2405,18 @@ fn ws_origin_error_response() -> tungstenite::handshake::server::ErrorResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_stream_limit_is_replaced_while_in_use() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)), 5060);
+        update_stream_rate_limit(RateLimitConfig::new(1, 1).unwrap());
+        assert!(admit_by_rate(stream_rate_limiter(), peer));
+        assert!(!admit_by_rate(stream_rate_limiter(), peer), "one a second");
+        update_stream_rate_limit(RateLimitConfig::disabled());
+        assert!(admit_by_rate(stream_rate_limiter(), peer), "off now");
+        update_stream_rate_limit(RateLimitConfig::new(200, 1).unwrap());
+    }
+
     use super::*;
 
     #[test]

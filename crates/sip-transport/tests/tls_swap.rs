@@ -21,6 +21,9 @@
 //! client's connection live across the swap and proving it
 //! continues to read/write.
 
+// rustls 0.23.49 deprecates the builders that take the process's default
+// provider; the test uses that default as the code under test does.
+#![allow(deprecated)]
 #![cfg(feature = "tls")]
 
 use std::net::SocketAddr;
