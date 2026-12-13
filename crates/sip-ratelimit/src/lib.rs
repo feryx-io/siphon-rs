@@ -46,7 +46,7 @@
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::debug;
@@ -56,7 +56,9 @@ const CLEANUP_EVERY_CHECKS: u64 = 1024;
 
 // Security constants for DoS prevention
 const MAX_KEY_LENGTH: usize = 256;
-const MAX_TRACKED_KEYS: usize = 100_000;
+/// How many keys a limiter tracks at once unless told otherwise
+/// ([`RateLimiter::set_max_tracked_keys`]): past it a new key is refused.
+pub const DEFAULT_MAX_TRACKED_KEYS: usize = 100_000;
 const MAX_REQUESTS_PER_WINDOW: u32 = 1_000_000;
 const MAX_WINDOW_SECS: u64 = 86400; // 24 hours
 const MAX_BURST_CAPACITY: u32 = 10_000;
@@ -493,6 +495,8 @@ pub struct RateLimiter {
     /// Throttle for [`Self::should_log_blocked`] on keys that have no
     /// bucket (rejected at max capacity or invalid), unix seconds.
     untracked_warn_secs: Arc<AtomicU64>,
+    /// Keys tracked at most ([`Self::set_max_tracked_keys`]).
+    max_tracked_keys: Arc<AtomicUsize>,
 }
 
 impl RateLimiter {
@@ -503,7 +507,20 @@ impl RateLimiter {
             buckets: Arc::new(DashMap::new()),
             metrics: Arc::new(RateLimitMetrics::new()),
             untracked_warn_secs: Arc::new(AtomicU64::new(0)),
+            max_tracked_keys: Arc::new(AtomicUsize::new(DEFAULT_MAX_TRACKED_KEYS)),
         }
+    }
+
+    /// How many keys this limiter tracks at once, while running: a new key
+    /// past it is refused until idle keys are cleaned up. Keys already
+    /// tracked over a lowered limit stay until they go idle. At least 1.
+    pub fn set_max_tracked_keys(&self, max: usize) {
+        self.max_tracked_keys.store(max.max(1), Ordering::Relaxed);
+    }
+
+    /// The keys this limiter tracks at most.
+    pub fn max_tracked_keys(&self) -> usize {
+        self.max_tracked_keys.load(Ordering::Relaxed)
     }
 
     /// Create a disabled rate limiter (allows all requests)
@@ -551,11 +568,12 @@ impl RateLimiter {
         }
 
         // Check if we've hit the max tracked keys limit
-        if !self.buckets.contains_key(key) && self.buckets.len() >= MAX_TRACKED_KEYS {
+        let max_tracked = self.max_tracked_keys();
+        if !self.buckets.contains_key(key) && self.buckets.len() >= max_tracked {
             debug!(
                 key,
                 current = self.buckets.len(),
-                max = MAX_TRACKED_KEYS,
+                max = max_tracked,
                 "rate limiter at max capacity, rejecting new key"
             );
             self.metrics
@@ -838,6 +856,14 @@ impl RateLimiterSet {
         }
     }
 
+    /// How many sources each limiter of the set tracks at once
+    /// ([`RateLimiter::set_max_tracked_keys`]).
+    pub fn set_max_tracked_keys(&self, max: usize) {
+        for limiter in [&self.auth, &self.register, &self.invite, &self.connections] {
+            limiter.set_max_tracked_keys(max);
+        }
+    }
+
     /// Clean up idle rate limiters in all categories
     pub fn cleanup_idle(&self) -> usize {
         self.auth.cleanup_idle()
@@ -993,6 +1019,26 @@ mod tests {
             limiter.check_rate_limit("test-key"),
             "Should allow request after refill"
         );
+    }
+
+    #[test]
+    fn the_keys_tracked_at_most_can_be_set_while_running() {
+        let limiter = RateLimiter::new(RateLimitConfig::new(10, 60).unwrap());
+        assert_eq!(limiter.max_tracked_keys(), DEFAULT_MAX_TRACKED_KEYS);
+        limiter.set_max_tracked_keys(2);
+        assert!(limiter.check_rate_limit("a"));
+        assert!(limiter.check_rate_limit("b"));
+        assert!(!limiter.check_rate_limit("c"), "a third key past the limit");
+        assert!(limiter.check_rate_limit("a"), "a tracked key still checked");
+        limiter.set_max_tracked_keys(3);
+        assert!(limiter.check_rate_limit("c"));
+        limiter.set_max_tracked_keys(0);
+        assert_eq!(limiter.max_tracked_keys(), 1, "never below one");
+
+        let set = RateLimiterSet::new();
+        set.set_max_tracked_keys(5);
+        assert_eq!(set.invite().max_tracked_keys(), 5);
+        assert_eq!(set.auth().max_tracked_keys(), 5);
     }
 
     #[test]

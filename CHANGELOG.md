@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- siphon-ratelimit 0.4.1: how many keys a limiter tracks at once is
+  settable while it runs (`RateLimiter::set_max_tracked_keys`,
+  `RateLimiterSet::set_max_tracked_keys`, `max_tracked_keys`). It was fixed
+  at 100,000, now `DEFAULT_MAX_TRACKED_KEYS` and still the default: a busy
+  edge scanned from many addresses refused every new source past it.
+
 ## [2026-12-13.1] — workspace release
 
 Crate versions in this release: siphon-core 0.7.9. Every other crate is
