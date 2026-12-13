@@ -348,6 +348,10 @@ impl TokenBucket {
     /// Try to consume a token
     fn try_consume(&mut self, config: &RateLimitConfig) -> bool {
         self.refill(config);
+        // A burst lowered since this bucket filled.
+        if config.burst_capacity > 0 {
+            self.tokens = self.tokens.min(config.burst_capacity as f64);
+        }
         self.last_access = Instant::now();
 
         if self.tokens >= 1.0 {
@@ -481,7 +485,9 @@ impl RateLimitInfo {
 /// Thread-safe rate limiter with configurable limits
 #[derive(Debug, Clone)]
 pub struct RateLimiter {
-    config: Arc<RateLimitConfig>,
+    /// Replaceable while running ([`RateLimiter::set_config`]): every
+    /// check reads it as it is then.
+    config: Arc<RwLock<Arc<RateLimitConfig>>>,
     buckets: Arc<DashMap<String, RwLock<TokenBucket>>>,
     metrics: Arc<RateLimitMetrics>,
     /// Throttle for [`Self::should_log_blocked`] on keys that have no
@@ -493,7 +499,7 @@ impl RateLimiter {
     /// Create a new rate limiter with given configuration
     pub fn new(config: RateLimitConfig) -> Self {
         Self {
-            config: Arc::new(config),
+            config: Arc::new(RwLock::new(Arc::new(config))),
             buckets: Arc::new(DashMap::new()),
             metrics: Arc::new(RateLimitMetrics::new()),
             untracked_warn_secs: Arc::new(AtomicU64::new(0)),
@@ -530,9 +536,10 @@ impl RateLimiter {
 
         // Track total checks
         let check_count = self.metrics.total_checks.fetch_add(1, Ordering::Relaxed) + 1;
+        let config = self.config();
 
         // If disabled, allow all requests
-        if !self.config.enabled {
+        if !config.enabled {
             self.metrics
                 .allowed_requests
                 .fetch_add(1, Ordering::Relaxed);
@@ -561,10 +568,10 @@ impl RateLimiter {
         let bucket = self
             .buckets
             .entry(key.to_string())
-            .or_insert_with(|| RwLock::new(TokenBucket::new(self.config.burst_capacity as f64)));
+            .or_insert_with(|| RwLock::new(TokenBucket::new(config.burst_capacity as f64)));
 
         // Try to consume a token
-        let allowed = bucket.write().try_consume(&self.config);
+        let allowed = bucket.write().try_consume(&config);
 
         if allowed {
             self.metrics
@@ -638,12 +645,13 @@ impl RateLimiter {
     /// Returns the number of rate limiters removed.
     pub fn cleanup_idle(&self) -> usize {
         self.metrics.cleanup_runs.fetch_add(1, Ordering::Relaxed);
+        let config = self.config();
 
-        if !self.config.enabled {
+        if !config.enabled {
             return 0;
         }
 
-        let timeout = Duration::from_secs(self.config.idle_timeout_secs);
+        let timeout = Duration::from_secs(config.idle_timeout_secs);
         let mut removed = 0;
 
         self.buckets.retain(|key, bucket| {
@@ -673,9 +681,10 @@ impl RateLimiter {
     ///
     /// Returns None if the key doesn't exist yet
     pub fn remaining_tokens(&self, key: &str) -> Option<u32> {
+        let config = self.config();
         self.buckets.get(key).map(|bucket| {
             let mut bucket = bucket.write();
-            bucket.refill(&self.config);
+            bucket.refill(&config);
             bucket.tokens as u32
         })
     }
@@ -690,9 +699,16 @@ impl RateLimiter {
         self.buckets.clear();
     }
 
-    /// Get configuration
-    pub fn config(&self) -> &RateLimitConfig {
-        &self.config
+    /// The configuration as it is now.
+    pub fn config(&self) -> Arc<RateLimitConfig> {
+        Arc::clone(&self.config.read())
+    }
+
+    /// Replaces the configuration while running: taken by the next check.
+    /// Each key keeps its bucket; tokens over a lowered burst are dropped
+    /// at that key's next check.
+    pub fn set_config(&self, config: RateLimitConfig) {
+        *self.config.write() = Arc::new(config);
     }
 
     /// Get rate limit information for a specific key
@@ -703,17 +719,18 @@ impl RateLimiter {
     ///
     /// Returns `None` if the key doesn't exist yet (hasn't made any requests).
     pub fn get_limit_info(&self, key: &str) -> Option<RateLimitInfo> {
-        if !self.config.enabled {
+        let config = self.config();
+        if !config.enabled {
             return None;
         }
 
         let bucket = self.buckets.get(key)?;
         let mut bucket = bucket.write();
-        bucket.refill(&self.config);
+        bucket.refill(&config);
 
-        if self.config.refill_interval_ms == 0
-            || self.config.tokens_per_refill == 0
-            || self.config.burst_capacity == 0
+        if config.refill_interval_ms == 0
+            || config.tokens_per_refill == 0
+            || config.burst_capacity == 0
         {
             let reset_at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -721,7 +738,7 @@ impl RateLimiter {
                 .as_secs();
 
             return Some(RateLimitInfo {
-                limit: self.config.max_requests,
+                limit: config.max_requests,
                 remaining: bucket.tokens as u32,
                 reset_at,
                 retry_after: 0,
@@ -729,10 +746,10 @@ impl RateLimiter {
         }
 
         // Calculate when the bucket will be fully refilled
-        let time_to_full = if bucket.tokens < self.config.burst_capacity as f64 {
-            let tokens_needed = self.config.burst_capacity as f64 - bucket.tokens;
-            let refills_needed = (tokens_needed / self.config.tokens_per_refill as f64).ceil();
-            Duration::from_millis(refills_needed as u64 * self.config.refill_interval_ms)
+        let time_to_full = if bucket.tokens < config.burst_capacity as f64 {
+            let tokens_needed = config.burst_capacity as f64 - bucket.tokens;
+            let refills_needed = (tokens_needed / config.tokens_per_refill as f64).ceil();
+            Duration::from_millis(refills_needed as u64 * config.refill_interval_ms)
         } else {
             Duration::from_secs(0)
         };
@@ -744,7 +761,7 @@ impl RateLimiter {
             + time_to_full.as_secs();
 
         Some(RateLimitInfo {
-            limit: self.config.max_requests,
+            limit: config.max_requests,
             remaining: bucket.tokens as u32,
             reset_at,
             retry_after: time_to_full.as_secs(),
@@ -1271,5 +1288,27 @@ mod tests {
         assert_eq!(config.tokens_per_refill(), 1);
         assert_eq!(config.idle_timeout_secs(), 300);
         assert!(config.enabled());
+    }
+
+    #[test]
+    fn a_new_config_is_taken_by_the_next_check() {
+        let limiter = RateLimiter::new(RateLimitConfig::new(2, 1).unwrap());
+        assert!(limiter.check_rate_limit("10.0.0.1"));
+        assert!(limiter.check_rate_limit("10.0.0.1"));
+        assert!(!limiter.check_rate_limit("10.0.0.1"), "two a second");
+
+        limiter.set_config(RateLimitConfig::disabled());
+        assert!(
+            limiter.check_rate_limit("10.0.0.1"),
+            "off: everything passes"
+        );
+        assert!(!limiter.config().enabled());
+
+        // A lower burst: tokens over it are dropped at the next check.
+        let limiter = RateLimiter::new(RateLimitConfig::new(10, 1).unwrap());
+        assert!(limiter.check_rate_limit("10.0.0.2"));
+        limiter.set_config(RateLimitConfig::new(1, 1).unwrap());
+        assert!(limiter.check_rate_limit("10.0.0.2"));
+        assert!(!limiter.check_rate_limit("10.0.0.2"), "one a second now");
     }
 }

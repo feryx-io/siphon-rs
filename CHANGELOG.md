@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-13] — workspace release
+
+Crate versions in this release: siphon-ratelimit 0.4.0, siphon-transport
+0.9.0. Every other crate is unchanged: siphon-core 0.7.8, siphon-parse 0.4.0,
+siphon-transaction 0.9.1, siphon-dns 0.3.0, siphon-dialog 0.4.0, siphon-auth
+0.4.0, siphon-identity 0.3.0, siphon-registrar 0.3.2, siphon-proxy 0.3.0,
+siphon-uac 0.10.0, siphon-uas 0.5.2, siphon-sdp 0.3.2, siphon-observe 0.3.0,
+siphon-testkit 0.1.1, siphon-hep 0.1.0, siphond 0.7.3.
+
+**Breaking changes:** `RateLimiter::config()` returns an
+`Arc<RateLimitConfig>` instead of a `&RateLimitConfig`, since the
+configuration can now be replaced while the limiter runs. A caller that
+reads a field (`limiter.config().enabled()`) still compiles.
+
+### Added
+
+- **siphon-ratelimit 0.4.0**: `RateLimiter::set_config`, which replaces a
+  running limiter's configuration. The next check of each key is judged by
+  it, and a key keeps its bucket. Tokens over a lowered burst are dropped
+  at that key's next check.
+- **siphon-transport 0.9.0**: `update_udp_rate_limit` and
+  `update_stream_rate_limit`, which set the per-source ingress limits or
+  replace them while they are in use. `set_udp_rate_limit` and
+  `set_stream_rate_limit` are unchanged: the first setting stays. FCP uses
+  the new functions to take `max_messages_per_source` without a restart.
+
+### Fixed
+
+- The lint gate on rustls 0.23.49: it deprecates the config builders that
+  read the process's default `CryptoProvider`. siphon-transport keeps using
+  that default, as callers install it, under a local
+  `#[allow(deprecated)]`.
+
 ## [2026-12-03] — workspace release
 
 Crate versions in this release: siphon-uac 0.10.0. Every other crate is

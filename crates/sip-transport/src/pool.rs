@@ -2002,6 +2002,7 @@ mod tests {
 
         // Empty-root client config: required by the signature but never used
         // on the reuse path (we return before any handshake).
+        #[allow(deprecated)]
         let config = std::sync::Arc::new(
             ClientConfig::builder()
                 .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())

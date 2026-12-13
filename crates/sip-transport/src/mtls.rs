@@ -182,6 +182,9 @@ pub fn client_cert_verifier(
     roots: RootCertStore,
     mode: ClientAuthMode,
 ) -> Result<Arc<dyn ClientCertVerifier>> {
+    // The process's default provider, as the caller installed it (rustls
+    // 0.23.49 deprecates reading it here, in favour of naming one).
+    #[allow(deprecated)]
     let builder = WebPkiClientVerifier::builder(Arc::new(roots));
     let builder = match mode {
         ClientAuthMode::Optional => builder.allow_unauthenticated(),
@@ -209,6 +212,9 @@ pub fn build_rustls_server_config(
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE"))
         .unwrap_or(false);
 
+    // The process's default provider, as the caller installed it (rustls
+    // 0.23.49 deprecates reading it here, in favour of naming one).
+    #[allow(deprecated)]
     let builder = if tls12_only {
         ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
     } else {
@@ -254,6 +260,9 @@ pub fn build_rustls_client_config(
     roots: RootCertStore,
     identity: Option<ClientIdentity>,
 ) -> Result<Arc<ClientConfig>> {
+    // The process's default provider, as the caller installed it (rustls
+    // 0.23.49 deprecates reading it here, in favour of naming one).
+    #[allow(deprecated)]
     let builder = ClientConfig::builder().with_root_certificates(roots);
     let config = match identity {
         Some(identity) => {
