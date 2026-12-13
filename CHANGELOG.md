@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-13.1] — workspace release
+
+Crate versions in this release: siphon-core 0.7.9. Every other crate is
+unchanged: siphon-parse 0.4.0, siphon-transport 0.9.0, siphon-transaction
+0.9.1, siphon-dns 0.3.0, siphon-dialog 0.4.0, siphon-auth 0.4.0,
+siphon-identity 0.3.0, siphon-registrar 0.3.2, siphon-proxy 0.3.0,
+siphon-uac 0.10.0, siphon-uas 0.5.2, siphon-sdp 0.3.2, siphon-observe 0.3.0,
+siphon-ratelimit 0.4.0, siphon-testkit 0.1.1, siphon-hep 0.1.0, siphond 0.7.3.
+
+### Fixed
+
+- siphon-core 0.7.9: a multipart boundary survives its round trip.
+  `MultipartBody::parse` refuses a quoted `boundary` whose quote is never
+  closed (`InvalidBoundary`) instead of stripping the lone quote, and
+  `MultipartBody::content_type` quotes a boundary holding a character a
+  token may not (RFC 2045 §5.1: a space, `(`, `)`, `,`, `/`, `:`, `=`,
+  `?`). Before, `boundary=" =` was read as ` =` and written back unquoted,
+  so the leading space was lost and the written body had no parts (found
+  by the nightly `parse_multipart` fuzz target).
+
 ## [2026-12-13] — workspace release
 
 Crate versions in this release: siphon-ratelimit 0.4.0, siphon-transport
