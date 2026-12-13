@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-13.2] — workspace release
+
+Crate versions in this release: siphon-ratelimit 0.4.1, siphon-transport
+0.9.1. Every other crate is unchanged: siphon-core 0.7.9, siphon-parse 0.4.0,
+siphon-transaction 0.9.1, siphon-dns 0.3.0, siphon-dialog 0.4.0, siphon-auth
+0.4.0, siphon-identity 0.3.0, siphon-registrar 0.3.2, siphon-proxy 0.3.0,
+siphon-uac 0.10.0, siphon-uas 0.5.2, siphon-sdp 0.3.2, siphon-observe 0.3.0,
+siphon-testkit 0.1.1, siphon-hep 0.1.0, siphond 0.7.3.
+
 ### Added
 
 - siphon-ratelimit 0.4.1: how many keys a limiter tracks at once is
