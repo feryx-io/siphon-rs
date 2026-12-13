@@ -255,8 +255,18 @@ impl MultipartBody {
     }
 
     /// The `Content-Type` value for this body (`multipart/mixed;boundary=…`).
+    /// The boundary is quoted when it holds a character a token may not
+    /// (RFC 2045 §5.1: a space, `(`, `)`, `,`, `/`, `:`, `=` or `?`).
     pub fn content_type(&self) -> String {
-        format!("multipart/{};boundary={}", self.subtype, self.boundary)
+        let token = self
+            .boundary
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "'+_-.".contains(c));
+        if token {
+            format!("multipart/{};boundary={}", self.subtype, self.boundary)
+        } else {
+            format!("multipart/{};boundary=\"{}\"", self.subtype, self.boundary)
+        }
     }
 
     /// The body as it goes on the wire.
@@ -301,8 +311,8 @@ impl MultipartBody {
             .skip(1)
             .filter_map(|p| p.split_once('='))
             .find(|(k, _)| k.trim().eq_ignore_ascii_case("boundary"))
-            .map(|(_, v)| v.trim().trim_matches('"').to_string())
-            .ok_or_else(|| MultipartError::InvalidBoundary("missing".into()))?;
+            .map(|(_, v)| unquote(v.trim()))
+            .ok_or_else(|| MultipartError::InvalidBoundary("missing".into()))??;
         validate_boundary(&boundary)?;
 
         let delimiter = format!("--{}", boundary).into_bytes();
@@ -433,6 +443,20 @@ fn validate_header_value(value: &str) -> Result<(), MultipartError> {
         ));
     }
     Ok(())
+}
+
+/// A parameter's value: a token as it is, or a quoted string without its
+/// quotes. A quote that is never closed is refused, never guessed at: what
+/// it holds would not be read back the same.
+fn unquote(value: &str) -> Result<String, MultipartError> {
+    match value.strip_prefix('"') {
+        None => Ok(value.to_string()),
+        Some(quoted) => quoted
+            .strip_suffix('"')
+            .filter(|inner| !inner.contains('"'))
+            .map(str::to_string)
+            .ok_or_else(|| MultipartError::InvalidBoundary(format!("unterminated quote: {value}"))),
+    }
 }
 
 /// RFC 2046 §5.1.1: 1–70 `bchars`, not ending in a space.
@@ -618,5 +642,38 @@ mod tests {
                 assert_eq!(again.parts().len(), parsed.parts().len(), "{body:?}");
             }
         }
+    }
+
+    /// A boundary a token cannot hold is written quoted and read back the
+    /// same; a quote never closed is refused (nightly fuzzing, run
+    /// 48918237210: `boundary=" =` was read as ` =` and written unquoted,
+    /// so the leading space was lost and no part was found again).
+    #[test]
+    fn a_boundary_survives_its_round_trip() {
+        let body = b"-- =\r\nContent-Type: text/plain\r\n\r\nhi\r\n-- =--\r\n";
+        let parsed = MultipartBody::parse("multipart/mixed;boundary=\" =\"", body).unwrap();
+        assert_eq!(parsed.boundary(), " =");
+        assert_eq!(parsed.content_type(), "multipart/mixed;boundary=\" =\"");
+        let again = MultipartBody::parse(&parsed.content_type(), &parsed.to_bytes()).unwrap();
+        assert_eq!(again.boundary(), " =");
+        assert_eq!(again.parts().len(), 1);
+
+        for unterminated in ["\" =", "\"", "\"a\"b\"", "a\""] {
+            let ct = format!("multipart/mixed;boundary={unterminated}");
+            assert!(
+                matches!(
+                    MultipartBody::parse(&ct, body),
+                    Err(MultipartError::InvalidBoundary(_))
+                ),
+                "{ct}"
+            );
+        }
+        // A token stays unquoted.
+        let plain = MultipartBody::parse(
+            "multipart/mixed;boundary=abc",
+            b"--abc\r\nContent-Type: text/plain\r\n\r\nhi\r\n--abc--\r\n",
+        )
+        .unwrap();
+        assert_eq!(plain.content_type(), "multipart/mixed;boundary=abc");
     }
 }

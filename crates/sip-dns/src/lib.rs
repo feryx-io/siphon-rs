@@ -1465,7 +1465,11 @@ mod tests {
         // "high" should be selected much more often than "low"
         let high_count = selections.get(&SmolStr::new("high")).unwrap_or(&0);
         let low_count = selections.get(&SmolStr::new("low")).unwrap_or(&0);
-        assert!(*high_count > *low_count * 50); // Should be ~100x more
+        // "low" is picked 1 time in 101: about 10 of 1,000 (Poisson). Fewer
+        // than 40 is beyond doubt and never fails by chance; the old bound
+        // (`high > 50 × low`, about 20) failed a few runs in a thousand.
+        assert!(*low_count < 40, "low picked {low_count} of 1000");
+        assert!(*high_count > 960, "high picked {high_count} of 1000");
     }
 
     #[test]
