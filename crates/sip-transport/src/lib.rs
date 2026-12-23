@@ -72,7 +72,7 @@ use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
-use tracing::{error, info, warn, Instrument};
+use tracing::{debug, error, info, warn, Instrument};
 #[cfg(feature = "ws")]
 use {
     futures_util::{SinkExt, StreamExt},
@@ -497,6 +497,52 @@ fn default_ingress_rate_config(per_sec: u32) -> RateLimitConfig {
         .with_idle_timeout(INGRESS_RATE_IDLE_TTL_SECS)
 }
 
+/// The receive buffer [`run_udp`] asks for on its socket, 4 MiB: room for
+/// a burst. A SIP node's replies to a fan-out (an INFO to every member of
+/// a room, a NOTIFY to every watcher) arrive together, and at Linux's
+/// default of about 200 KiB — some ninety small datagrams — a burst
+/// overflows it and the kernel drops what else arrives meanwhile, an
+/// answer to a call among them.
+pub const DEFAULT_UDP_RECV_BUFFER: usize = 4 * 1024 * 1024;
+
+static UDP_RECV_BUFFER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_UDP_RECV_BUFFER);
+
+/// The receive buffer, in bytes, that [`run_udp`] and
+/// [`size_udp_recv_buffer`] ask for (default [`DEFAULT_UDP_RECV_BUFFER`]);
+/// `0` leaves the operating system's default. Takes effect on sockets
+/// sized after the call.
+pub fn set_udp_recv_buffer(bytes: usize) {
+    UDP_RECV_BUFFER.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Asks for the configured receive buffer ([`set_udp_recv_buffer`]) on
+/// `socket` and returns the size the kernel reports. The kernel caps the
+/// request at its maximum (`net.core.rmem_max` on Linux, which reports
+/// twice what it grants); a cap below the request is logged as a warning
+/// naming that setting. `Ok(None)` when sizing is turned off. For a
+/// receive loop of one's own; [`run_udp`] calls it.
+pub fn size_udp_recv_buffer(socket: &UdpSocket) -> std::io::Result<Option<usize>> {
+    let wanted = UDP_RECV_BUFFER.load(std::sync::atomic::Ordering::Relaxed);
+    if wanted == 0 {
+        return Ok(None);
+    }
+    let sock = socket2::SockRef::from(socket);
+    sock.set_recv_buffer_size(wanted)?;
+    let granted = sock.recv_buffer_size()?;
+    if granted < wanted {
+        warn!(
+            requested = wanted,
+            granted,
+            "the kernel capped the UDP receive buffer; a burst may overflow it \
+             and drop packets — raise net.core.rmem_max (Linux) to at least the request"
+        );
+    } else {
+        debug!(requested = wanted, granted, "UDP receive buffer sized");
+    }
+    Ok(Some(granted))
+}
+
 static UDP_RATE_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
 static STREAM_RATE_LIMITER: std::sync::OnceLock<RateLimiter> = std::sync::OnceLock::new();
 
@@ -696,6 +742,9 @@ pub async fn run_udp(socket: Arc<UdpSocket>, tx: mpsc::Sender<InboundPacket>) ->
     // Cached once for HEP capture below — avoids a syscall per
     // inbound packet on the hot path.
     let udp_local = bind;
+    if let Err(e) = size_udp_recv_buffer(&socket) {
+        warn!(%bind, error = %e, "the UDP receive buffer could not be sized; the OS default stays");
+    }
     info!(%bind, "listening (udp)");
     transport_metrics().on_accept(TransportLabel::Udp);
     let mut buf = vec![0u8; 65_535];
@@ -2431,6 +2480,7 @@ fn ws_origin_error_response() -> tungstenite::handshake::server::ErrorResponse {
 mod tests {
     #[test]
     fn the_sources_tracked_are_set_on_the_ingress_limiters_in_use() {
+        let _turn = INGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Above the default, so other tests' traffic is never refused.
         let _ = udp_rate_limiter();
         set_ingress_tracked_sources(123_456);
@@ -2445,8 +2495,23 @@ mod tests {
         set_ingress_tracked_sources(siphon_ratelimit::DEFAULT_MAX_TRACKED_KEYS);
     }
 
+    /// A burst of replies needs room: the socket is given the receive
+    /// buffer asked for, as far as the kernel allows, and none when sizing
+    /// is off. 64 KiB is under every default maximum, so it is granted.
+    #[tokio::test]
+    async fn a_udp_socket_gets_the_receive_buffer_asked_for() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        set_udp_recv_buffer(64 * 1024);
+        let granted = size_udp_recv_buffer(&socket).unwrap().expect("sized");
+        assert!(granted >= 64 * 1024, "granted {granted}");
+        set_udp_recv_buffer(0);
+        assert_eq!(size_udp_recv_buffer(&socket).unwrap(), None);
+        set_udp_recv_buffer(DEFAULT_UDP_RECV_BUFFER);
+    }
+
     #[test]
     fn the_stream_limit_is_replaced_while_in_use() {
+        let _turn = INGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::net::{IpAddr, Ipv4Addr};
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)), 5060);
         update_stream_rate_limit(RateLimitConfig::new(1, 1).unwrap());
@@ -2454,7 +2519,7 @@ mod tests {
         assert!(!admit_by_rate(stream_rate_limiter(), peer), "one a second");
         update_stream_rate_limit(RateLimitConfig::disabled());
         assert!(admit_by_rate(stream_rate_limiter(), peer), "off now");
-        update_stream_rate_limit(RateLimitConfig::new(200, 1).unwrap());
+        update_stream_rate_limit(default_ingress_rate_config(DEFAULT_STREAM_RATE_LIMIT_FPS));
     }
 
     use super::*;
@@ -2745,6 +2810,7 @@ mod tests {
 
     #[test]
     fn stream_rate_limit_drops_after_threshold() {
+        let _turn = INGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Use an IP that no other test will hit so we don't see cross-test
         // pollution from the global stream rate limiter.
         let peer: SocketAddr = "203.0.113.77:5060".parse().unwrap();
@@ -2799,14 +2865,18 @@ mod tests {
         set_established_idle_timeout(DEFAULT_ESTABLISHED_IDLE_TIMEOUT_SECS);
     }
 
-    /// Held by tests that set the process-wide ingress exemption.
-    static EXEMPTION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Held by every test that sets or goes through the process-wide
+    /// ingress limiters, exemption or block. A frame checked by one test
+    /// asks the exemption another set (and one that clears itself is
+    /// gone), and a limiter replaced by one test changes another's count:
+    /// run side by side, they failed now and then.
+    static INGRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A blocked source gets no frame through, whatever its rate or rate
     /// exemption, and is let through again once the block is lifted.
     #[test]
     fn a_blocked_source_is_dropped_until_unblocked() {
-        let _serial = EXEMPTION_TEST_LOCK
+        let _serial = INGRESS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let blocked: SocketAddr = "203.0.113.93:5060".parse().unwrap();
@@ -2825,7 +2895,7 @@ mod tests {
     /// asked outside the lock (#144).
     #[test]
     fn an_exemption_predicate_may_set_the_exemption() {
-        let _serial = EXEMPTION_TEST_LOCK
+        let _serial = INGRESS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         set_ingress_rate_exemption(Some(Arc::new(|_| {
@@ -2844,7 +2914,7 @@ mod tests {
 
     #[test]
     fn an_exempt_source_is_never_rate_limited() {
-        let _serial = EXEMPTION_TEST_LOCK
+        let _serial = INGRESS_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Addresses no other test uses: the limiter and the exemption are
@@ -2874,6 +2944,7 @@ mod tests {
 
     #[test]
     fn stream_rate_limit_recovers_after_idle() {
+        let _turn = INGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let peer: SocketAddr = "203.0.113.78:5060".parse().unwrap();
         // Saturate: consumption far outpaces the token refill rate, so the
         // limiter must start refusing within (roughly) the burst capacity.
@@ -2911,6 +2982,7 @@ mod tests {
 
     #[test]
     fn rate_limited_drops_are_counted() {
+        let _turn = INGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::{AtomicU64, Ordering};
 
         #[derive(Debug, Default)]
