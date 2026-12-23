@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-23.1] — workspace release
+
+Crate versions in this release: siphon-auth 0.5.0, siphon-registrar 0.4.0,
+siphon-uas 0.7.0, siphon-uac 0.11.1, siphond 0.7.5. Every other crate is
+unchanged: siphon-core 0.7.9, siphon-parse 0.4.0, siphon-transport 0.9.2,
+siphon-transaction 0.10.0, siphon-dns 0.3.0, siphon-dialog 0.4.0,
+siphon-identity 0.3.0, siphon-proxy 0.3.1, siphon-sdp 0.3.3, siphon-observe
+0.3.0, siphon-ratelimit 0.4.1, siphon-testkit 0.1.1, siphon-hep 0.1.0.
+
+**Breaking changes:** siphon-auth 0.5.0 and siphon-registrar 0.4.0 take the
+`RateLimiter` of siphon-ratelimit 0.4, not 0.3. siphon-uas 0.7.0 takes the
+`Authenticator` of siphon-auth 0.5. No code of theirs changed.
+
+### Fixed
+
+- siphon-auth 0.5.0, siphon-registrar 0.4.0: on crates.io, both still required
+  siphon-ratelimit 0.3 after 0.4 was out. A build held two copies of it, and a
+  0.4 `RateLimiter` could not be given to either. siphon-uas 0.7.0, siphon-uac
+  0.11.1 and siphond 0.7.5 follow them.
+
 ## [2026-12-23] — workspace release
 
 Crate versions in this release: siphon-transaction 0.10.0, siphon-uas 0.6.0,
