@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Crate versions changed so far: siphon-transaction 0.10.0, siphon-uas 0.6.0,
 siphon-uac 0.11.0 and siphon-proxy 0.3.1 (for the siphon-transaction version
-only), siphond 0.7.4.
+only), siphon-sdp 0.3.3, siphond 0.7.4.
 
 ### Fixed
 
@@ -24,6 +24,15 @@ only), siphond 0.7.4.
   one left an entry that nothing removed until the transaction limit did.
 - siphon-uas 0.6.0, siphond 0.7.4: a retransmitted request is not passed to the
   request handler again.
+- siphon-sdp 0.3.3: `negotiate_answer` takes the answer's direction from what
+  the offer and the local capabilities both allow (RFC 3264 §6.1). A sendonly
+  offer met by recvonly capabilities, and an inactive offer met by anything but
+  inactive, failed the whole answer with `IncompatibleDirection`. A sendonly
+  offer met by sendonly capabilities was answered recvonly, a stream the local
+  side had not agreed to; with no direction in common the answer is now
+  inactive.
+- siphon-sdp 0.3.3: a parse error names the line that failed instead of quoting
+  the rest of the body, which can hold `a=crypto` keys and ended up in logs.
 
 ### Added
 

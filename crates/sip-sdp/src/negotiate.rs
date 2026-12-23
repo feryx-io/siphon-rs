@@ -253,7 +253,7 @@ fn negotiate_media(
     let local_dir = extract_direction(&local_media.attributes).unwrap_or(Direction::SendRecv);
 
     // Negotiate direction from answerer's perspective
-    let answer_dir = offer_dir.reverse().negotiate(&local_dir)?;
+    let answer_dir = answer_direction(offer_dir, local_dir);
 
     // Build answer media
     let mut answer_media = base_answer_media(offer_media, local_media.port);
@@ -412,6 +412,25 @@ fn create_rejected_media(
             .map_err(|e| NegotiationError::InvalidSdp(e.to_string()))?;
     }
     Ok(rejected)
+}
+
+/// Direction of the answer (RFC 3264 §6.1): media flows one way only if the
+/// offer allows it and we do. `local` is what we are willing to do, so it is
+/// compared with the reversed offer as an intersection. `Direction::negotiate`
+/// pairs two opposite ends instead, and refuses recvonly against sendonly.
+fn answer_direction(offered: Direction, local: Direction) -> Direction {
+    let allowed = offered.reverse();
+    let sends = |d| matches!(d, Direction::SendRecv | Direction::SendOnly);
+    let receives = |d| matches!(d, Direction::SendRecv | Direction::RecvOnly);
+    match (
+        sends(allowed) && sends(local),
+        receives(allowed) && receives(local),
+    ) {
+        (true, true) => Direction::SendRecv,
+        (true, false) => Direction::SendOnly,
+        (false, true) => Direction::RecvOnly,
+        (false, false) => Direction::Inactive,
+    }
 }
 
 /// Extract direction from attributes
@@ -794,6 +813,54 @@ mod tests {
         // SendRecv + SendOnly = RecvOnly (from answerer's perspective)
         let result = sendrecv.reverse().negotiate(&sendonly).unwrap();
         assert_eq!(result, Direction::SendOnly);
+    }
+
+    /// RFC 3264 §6.1, every offered direction against every local one.
+    #[test]
+    fn answers_every_direction_pair() {
+        use Direction::{Inactive, RecvOnly, SendOnly, SendRecv};
+        let audio = |direction: Direction| {
+            SessionDescription::builder()
+                .origin("a", "1", "192.0.2.1")
+                .unwrap()
+                .session_name("-")
+                .unwrap()
+                .connection("192.0.2.1")
+                .unwrap()
+                .media(
+                    MediaDescription::audio(8000)
+                        .add_format(0)
+                        .unwrap()
+                        .with_direction(match direction {
+                            SendRecv => "sendrecv",
+                            SendOnly => "sendonly",
+                            RecvOnly => "recvonly",
+                            Inactive => "inactive",
+                        })
+                        .unwrap(),
+                )
+                .unwrap()
+                .build()
+        };
+        let cases = [
+            (SendRecv, [SendRecv, SendOnly, RecvOnly, Inactive]),
+            (SendOnly, [RecvOnly, Inactive, RecvOnly, Inactive]),
+            (RecvOnly, [SendOnly, SendOnly, Inactive, Inactive]),
+            (Inactive, [Inactive, Inactive, Inactive, Inactive]),
+        ];
+        for (offered, expected) in cases {
+            for (local, expected) in [SendRecv, SendOnly, RecvOnly, Inactive]
+                .into_iter()
+                .zip(expected)
+            {
+                let answer = negotiate_answer(&audio(offered), "192.0.2.2", &audio(local)).unwrap();
+                assert_eq!(
+                    extract_direction(&answer.media[0].attributes),
+                    Some(expected),
+                    "offered {offered:?}, local {local:?}"
+                );
+            }
+        }
     }
 
     fn savp_avp_alternatives_offer(savp_first: bool) -> SessionDescription {
