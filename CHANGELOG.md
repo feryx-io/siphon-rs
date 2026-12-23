@@ -9,10 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Crate versions changed so far: siphon-transaction 0.10.0, siphon-uas 0.6.0,
 siphon-uac 0.11.0 and siphon-proxy 0.3.1 (for the siphon-transaction version
-only), siphon-sdp 0.3.3, siphond 0.7.4.
+only), siphon-sdp 0.3.3, siphon-transport 0.9.2, siphond 0.7.4.
 
 ### Fixed
 
+- siphon-transport 0.9.2: `run_udp` asks for a 4 MiB receive buffer on its
+  socket. At Linux's default of about 200 KiB, some ninety small datagrams, the
+  replies to a fan-out (an INFO to every member of a room) arriving together
+  overflowed it, and the kernel dropped what else came in meanwhile: in a 24-hour
+  soak, the 180 and 200 of one call in ten thousand. The kernel caps the request
+  at `net.core.rmem_max`; a cap below it is logged as a warning.
 - siphon-transaction 0.10.0: a lost 2xx no longer turns one call into two. The
   INVITE server transaction ended the moment it sent a 2xx, so a retransmitted
   INVITE matched nothing and reached the transaction user as a new call. It now
@@ -36,6 +42,8 @@ only), siphon-sdp 0.3.3, siphond 0.7.4.
 
 ### Added
 
+- siphon-transport 0.9.2: `set_udp_recv_buffer` (`0` keeps the OS default) and
+  `size_udp_recv_buffer`, for a receive loop that does not use `run_udp`.
 - siphon-transaction 0.10.0: `ServerTransactionHandle::is_retransmission`. A
   receive loop that does not use `IntegratedUAS::dispatch` must check it.
 - siphon-transaction 0.10.0: `TransactionManager::success_ack_received`, for a
