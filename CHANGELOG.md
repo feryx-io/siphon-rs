@@ -7,9 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Crate versions changed so far: siphon-transaction 0.10.0, siphon-uas 0.6.0,
+## [2026-12-23] — workspace release
+
+Crate versions in this release: siphon-transaction 0.10.0, siphon-uas 0.6.0,
 siphon-uac 0.11.0 and siphon-proxy 0.3.1 (for the siphon-transaction version
-only), siphon-sdp 0.3.3, siphon-transport 0.9.2, siphond 0.7.4.
+only), siphon-sdp 0.3.3, siphon-transport 0.9.2, siphond 0.7.4. Every other
+crate is unchanged: siphon-core 0.7.9, siphon-parse 0.4.0, siphon-dns 0.3.0,
+siphon-dialog 0.4.0, siphon-auth 0.4.0, siphon-identity 0.3.0,
+siphon-registrar 0.3.2, siphon-observe 0.3.0, siphon-ratelimit 0.4.1,
+siphon-testkit 0.1.1, siphon-hep 0.1.0.
 
 ### Fixed
 
