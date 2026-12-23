@@ -50,11 +50,11 @@ siphon-transport = { path = "crates/sip-transport", version = "0.9.2" }
 siphon-transaction = { path = "crates/sip-transaction", version = "0.10.0" }
 siphon-dns = { path = "crates/sip-dns", version = "0.3.0" }
 siphon-dialog = { path = "crates/sip-dialog", version = "0.4.0" }
-siphon-auth = { path = "crates/sip-auth", version = "0.4.0" }
-siphon-registrar = { path = "crates/sip-registrar", version = "0.3.2" }
+siphon-auth = { path = "crates/sip-auth", version = "0.5.0" }
+siphon-registrar = { path = "crates/sip-registrar", version = "0.4.0" }
 siphon-proxy = { path = "crates/sip-proxy", version = "0.3.1" }
-siphon-uas = { path = "crates/sip-uas", version = "0.6.0" }
-siphon-uac = { path = "crates/sip-uac", version = "0.11.0" }
+siphon-uas = { path = "crates/sip-uas", version = "0.7.0" }
+siphon-uac = { path = "crates/sip-uac", version = "0.11.1" }
 siphon-sdp = { path = "crates/sip-sdp", version = "0.3.3" }
 siphon-observe = { path = "crates/sip-observe", version = "0.3.0" }
 siphon-hep = { path = "crates/sip-hep", version = "0.1.0" }

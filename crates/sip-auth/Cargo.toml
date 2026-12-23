@@ -1,6 +1,6 @@
 [package]
 name = "siphon-auth"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license.workspace = true
 description = "Digest authentication for SIP (RFC 7616/7617)."
