@@ -106,6 +106,14 @@ pub fn branch_from_via(via: &str) -> Option<&str> {
     })
 }
 
+/// The sent-by of a Via header, without the whitespace RFC 3261 allows around its colon. Empty if
+/// there is none.
+fn sent_by_from_via(via: &str) -> String {
+    let before_params = via.split(';').next().unwrap_or_default();
+    let transport_and_sent_by = before_params.splitn(3, '/').nth(2).unwrap_or_default();
+    transport_and_sent_by.split_whitespace().skip(1).collect()
+}
+
 /// Returns the branch ID for the given request, if one is present.
 pub fn request_branch_id(req: &Request) -> Option<SmolStr> {
     let via = top_via(req)?;
@@ -233,33 +241,60 @@ pub enum ServerTransactionState {
     NonInvite(ServerNonInviteState),
 }
 
-/// Unique key identifying a transaction (branch + method + direction).
+/// Unique key identifying a transaction: branch, method and direction, and for a server
+/// transaction the sent-by of the client (RFC 3261 §17.2.3), since two clients may pick the same
+/// branch.
 /// All fields are private to prevent transaction key manipulation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TransactionKey {
     branch: SmolStr,
     method: Method,
+    /// In lower case. `None` for a client transaction.
+    sent_by: Option<SmolStr>,
     is_server: bool,
 }
 
 impl TransactionKey {
-    /// Creates a new transaction key.
-    pub fn new(branch: impl Into<SmolStr>, method: Method, is_server: bool) -> Self {
+    /// The key of a transaction we started.
+    pub fn client(branch: impl Into<SmolStr>, method: Method) -> Self {
         Self {
             branch: branch.into(),
             method,
-            is_server,
+            sent_by: None,
+            is_server: false,
         }
     }
 
-    /// Builds a transaction key from a request, deriving the branch parameter.
+    /// The key of a transaction a client started. `sent_by` is the host and port its Via names.
+    /// With the request at hand, use [`from_request`](Self::from_request).
+    pub fn server(branch: impl Into<SmolStr>, sent_by: &str, method: Method) -> Self {
+        Self {
+            branch: branch.into(),
+            method,
+            sent_by: Some(sent_by.to_ascii_lowercase().into()),
+            is_server: true,
+        }
+    }
+
+    /// Builds a transaction key from the top Via of a request. `None` if it has no branch.
     pub fn from_request(req: &Request, is_server: bool) -> Option<Self> {
-        let branch = request_branch_id(req)?;
-        Some(Self {
-            branch,
-            method: req.method().clone(),
-            is_server,
+        let via = top_via(req)?;
+        let branch = branch_from_via(via)?;
+        let method = req.method().clone();
+        Some(if is_server {
+            Self::server(branch, &sent_by_from_via(via), method)
+        } else {
+            Self::client(branch, method)
         })
+    }
+
+    /// The same client and branch with another method: from an ACK or a CANCEL to the INVITE it is
+    /// about.
+    pub fn with_method(&self, method: Method) -> Self {
+        Self {
+            method,
+            ..self.clone()
+        }
     }
 
     /// Returns the branch identifier.
@@ -270,6 +305,11 @@ impl TransactionKey {
     /// Returns the method.
     pub fn method(&self) -> &Method {
         &self.method
+    }
+
+    /// The client's sent-by, in lower case. `None` for a client transaction.
+    pub fn sent_by(&self) -> Option<&str> {
+        self.sent_by.as_deref()
     }
 
     /// Returns whether this is a server transaction.
@@ -424,6 +464,26 @@ mod tests {
         assert_eq!(key.branch.as_str(), branch);
         assert_eq!(key.method, Method::Invite);
         assert!(key.is_server);
+    }
+
+    #[test]
+    fn reads_the_sent_by_of_a_via() {
+        for (via, sent_by) in [
+            ("SIP/2.0/UDP host;branch=z", "host"),
+            ("SIP/2.0/UDP host:5060;branch=z", "host:5060"),
+            (
+                "SIP / 2.0 / UDP first.example.com: 4000;ttl=16;branch=z",
+                "first.example.com:4000",
+            ),
+            (
+                "SIP/2.0/TLS\t[2001:db8::1]:5061 ;branch=z",
+                "[2001:db8::1]:5061",
+            ),
+            ("SIP/2.0/UDP;branch=z", ""),
+            ("nonsense", ""),
+        ] {
+            assert_eq!(sent_by_from_via(via), sent_by, "{via}");
+        }
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! What decides which transaction a message belongs to.
 //!
 //! A transaction is matched by the branch parameter of the top `Via`, the
-//! method, and which side we are (RFC 3261 §17.2.3). All of it is read
+//! method, which side we are, and for a server the sent-by (RFC 3261
+//! §17.2.3). All of it is read
 //! out of a header a peer wrote, and it is a map key: a message that
 //! matches the wrong transaction is answered by the wrong state machine,
 //! and one that matches none is a transaction that never completes.
@@ -42,7 +43,7 @@ fuzz_target!(|data: &[u8]| {
     };
 
     // Reading the parts back must be total: they came from the wire.
-    let _ = (key.branch(), key.method());
+    let sent_by = key.sent_by().expect("a server key has one");
 
     // The key is a map key, so it has to hash and compare consistently —
     // the same request twice is the same transaction, once.
@@ -62,6 +63,6 @@ fuzz_target!(|data: &[u8]| {
 
     // A key built by hand from the same parts is the same key, which is
     // what lets a response find the transaction its request opened.
-    let rebuilt = TransactionKey::new(key.branch(), key.method().clone(), true);
+    let rebuilt = TransactionKey::server(key.branch(), sent_by, key.method().clone());
     assert_eq!(key, rebuilt, "a key did not survive being rebuilt");
 });
