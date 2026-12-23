@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Crate versions changed so far: siphon-transaction 0.10.0, siphon-uas 0.6.0,
+siphon-uac 0.11.0 and siphon-proxy 0.3.1 (for the siphon-transaction version
+only), siphond 0.7.4.
+
+### Fixed
+
+- siphon-transaction 0.10.0: a lost 2xx no longer turns one call into two. The
+  INVITE server transaction ended the moment it sent a 2xx, so a retransmitted
+  INVITE matched nothing and reached the transaction user as a new call. It now
+  stays in the new `Accepted` state for 64·T1 and absorbs them (RFC 6026 §7.1).
+- siphon-transaction 0.10.0: a 2xx to an INVITE is sent again from T1, doubling
+  to T2, until its ACK arrives or 64·T1 passes, on every transport (RFC 3261
+  §13.3.1.4). Nothing repeated it before.
+- siphon-transaction 0.10.0: the ACK to a 2xx opens no server transaction. Each
+  one left an entry that nothing removed until the transaction limit did.
+- siphon-uas 0.6.0, siphond 0.7.4: a retransmitted request is not passed to the
+  request handler again.
+
+### Added
+
+- siphon-transaction 0.10.0: `ServerTransactionHandle::is_retransmission`. A
+  receive loop that does not use `IntegratedUAS::dispatch` must check it.
+- siphon-transaction 0.10.0: `TransactionManager::success_ack_received`, for a
+  receive loop that does not pass the ACK to a 2xx to `receive_request`: without
+  either, the 2xx is repeated for 64·T1.
+
+### Changed
+
+- **Breaking**, siphon-transaction 0.10.0: new variants
+  `ServerInviteState::Accepted`, `TransactionTimer::L` and
+  `TransactionTimer::SuccessRepeat`.
+- siphon-transaction 0.10.0: an answered INVITE counts as an active server
+  transaction for 64·T1 (32 s), on TCP and TLS too, and its recorded duration
+  includes that. At the limit, those already ACKed are evicted first.
+
 ## [2026-12-13.2] — workspace release
 
 Crate versions in this release: siphon-ratelimit 0.4.1, siphon-transport

@@ -163,6 +163,12 @@ pub enum TransactionTimer {
     I,
     J,
     K,
+    /// RFC 6026 §7.1: 64·T1 after a 2xx to an INVITE, its server transaction
+    /// ends. Until then it absorbs retransmissions of the INVITE.
+    L,
+    /// RFC 3261 §13.3.1.4: a 2xx to an INVITE is sent again from T1, doubling
+    /// to T2, until its ACK arrives, on every transport.
+    SuccessRepeat,
     T1,
     T2,
     T4,
@@ -184,12 +190,14 @@ pub enum ClientInviteState {
     Terminated,
 }
 
-/// Server INVITE transaction states (RFC 3261 Figure 6).
+/// Server INVITE transaction states (RFC 3261 Figure 7, as updated by RFC 6026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ServerInviteState {
     Proceeding,
     Completed,
     Confirmed,
+    /// A 2xx was sent (RFC 6026 §7.1).
+    Accepted,
     Terminated,
 }
 

@@ -68,6 +68,7 @@
 //! - **Timer G** (retransmission): 0 for TCP/TLS (no retransmissions needed)
 //! - **Timer H** (transaction timeout): 64*T1 for all transports
 //! - **Timer I** (wait time for ACK): 0 for TCP/TLS, T4 for UDP
+//! - **Timer L** (wait time after a 2xx): 64*T1 for all transports
 
 use crate::TransactionTimer;
 use std::time::Duration;
@@ -237,6 +238,11 @@ impl TransportAwareTimers {
                     self.defaults.t4
                 }
             }
+
+            // After a 2xx: a hop beyond this one may be unreliable, so neither
+            // is zero on TCP (RFC 6026 §7.1, RFC 3261 §13.3.1.4).
+            TransactionTimer::L => self.defaults.t1.saturating_mul(64),
+            TransactionTimer::SuccessRepeat => self.defaults.t1,
 
             // Server non-INVITE timers
             TransactionTimer::J => {

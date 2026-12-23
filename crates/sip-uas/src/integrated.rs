@@ -377,6 +377,9 @@ impl IntegratedUAS {
     /// This is the main entry point for incoming requests. It routes the request
     /// to the appropriate trait method based on the SIP method.
     ///
+    /// A retransmission is dropped: the transaction layer has answered it, and
+    /// the handler has already seen the request.
+    ///
     /// # Arguments
     /// * `request` - The incoming SIP request
     /// * `handle` - Transaction handle for sending responses
@@ -392,6 +395,10 @@ impl IntegratedUAS {
             request.method(),
             ctx.peer()
         );
+
+        if handle.is_retransmission() {
+            return Ok(());
+        }
 
         if self.config.require_authentication && request.method() != &Method::Ack {
             let helper = self.helper.lock().await;

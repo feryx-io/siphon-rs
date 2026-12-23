@@ -40,7 +40,7 @@ use crate::{
     metrics::{TransactionMetrics, TransactionOutcome, TransportType},
     request_branch_id,
     timers::{TimerDefaults, Transport, TransportAwareTimers},
-    TransactionKey, TransactionTimer,
+    ServerInviteState, TransactionKey, TransactionTimer,
 };
 
 const MAX_TIMER_BUCKETS: usize = 10_000;
@@ -374,7 +374,7 @@ struct ServerEntry {
 }
 
 enum ServerKind {
-    Invite(ServerInviteFsm),
+    Invite(Box<ServerInviteFsm>),
     NonInvite(ServerNonInviteFsm),
 }
 
@@ -502,9 +502,9 @@ struct ManagerInner {
     dispatcher: Arc<dyn TransportDispatcher>,
     server: DashMap<TransactionKey, ServerEntry>,
     client: DashMap<TransactionKey, ClientEntry>,
-    /// INVITE server transactions that sent a reliable provisional, by
-    /// Call-ID: where a PRACK is matched (RFC 3262 §3).
-    prack_calls: DashMap<SmolStr, Vec<TransactionKey>>,
+    /// INVITE server transactions that sent a reliable provisional or a 2xx,
+    /// by Call-ID: where a PRACK (RFC 3262 §3) or the ACK to a 2xx is matched.
+    invite_calls: DashMap<SmolStr, Vec<TransactionKey>>,
     // Removed client_index - build TransactionKey directly from response
     timer_defaults: TimerDefaults,
     pool: Arc<ConnectionPool>,
@@ -715,7 +715,7 @@ impl TransactionManager {
             inner: Arc::new(ManagerInner {
                 dispatcher,
                 server: DashMap::new(),
-                prack_calls: DashMap::new(),
+                invite_calls: DashMap::new(),
                 client: DashMap::new(),
                 timer_defaults: TimerDefaults { t1, t2, t4 },
                 pool,
@@ -797,12 +797,17 @@ impl TransactionManager {
         false
     }
 
-    /// Finds the oldest server transaction based on start_time.
+    /// Finds the server transaction to evict: the oldest, but first those
+    /// whose 2xx was ACKed, which only wait out Timer L. A call that is still
+    /// ringing is not given up for one of them.
     fn find_oldest_server_transaction(&self) -> Option<TransactionKey> {
         self.inner
             .server
             .iter()
-            .min_by_key(|entry| entry.start_time)
+            .min_by_key(|entry| {
+                let settled = matches!(&entry.kind, ServerKind::Invite(fsm) if fsm.is_settled());
+                (!settled, entry.start_time)
+            })
             .map(|entry| entry.key().clone())
     }
 
@@ -851,6 +856,15 @@ impl TransactionManager {
     }
 
     /// Registers an inbound request and returns a handle to respond.
+    ///
+    /// A retransmission is dealt with here: the last response is sent again
+    /// where there is one. The handle then says
+    /// [`is_retransmission`](ServerTransactionHandle::is_retransmission), and
+    /// the request must not be passed to the transaction user a second time.
+    ///
+    /// The ACK to a 2xx stops the repeats of that 2xx and opens no
+    /// transaction. It is the transaction user's to handle, except that a
+    /// second ACK to the same 2xx counts as a retransmission.
     pub async fn receive_request(
         &self,
         request: Request,
@@ -870,16 +884,26 @@ impl TransactionManager {
                 is_server: true,
             };
             if let Some(mut entry) = self.inner.server.get_mut(&invite_key) {
-                if let ServerKind::Invite(fsm) = &mut entry.kind {
-                    let actions = fsm.on_event(ServerInviteEvent::ReceiveAck);
-                    drop(entry);
-                    self.apply_server_actions(&invite_key, actions).await;
-                    return ServerTransactionHandle {
-                        manager: self.clone(),
-                        key: invite_key,
-                    };
+                match &mut entry.kind {
+                    ServerKind::Invite(fsm) if fsm.state() != ServerInviteState::Accepted => {
+                        let actions = fsm.on_event(ServerInviteEvent::ReceiveAck);
+                        drop(entry);
+                        self.apply_server_actions(&invite_key, actions).await;
+                        return ServerTransactionHandle {
+                            manager: self.clone(),
+                            key: invite_key,
+                            retransmission: false,
+                        };
+                    }
+                    _ => {}
                 }
             }
+            let retransmission = self.success_ack_received(&request).await;
+            return ServerTransactionHandle {
+                manager: self.clone(),
+                key,
+                retransmission,
+            };
         }
 
         if let Some(mut entry) = self.inner.server.get_mut(&key) {
@@ -892,6 +916,7 @@ impl TransactionManager {
             return ServerTransactionHandle {
                 manager: self.clone(),
                 key,
+                retransmission: true,
             };
         }
 
@@ -930,7 +955,7 @@ impl TransactionManager {
 
         let mut entry = ServerEntry {
             kind: match method {
-                Method::Invite => ServerKind::Invite(ServerInviteFsm::new(timers)),
+                Method::Invite => ServerKind::Invite(Box::new(ServerInviteFsm::new(timers))),
                 _ => ServerKind::NonInvite(ServerNonInviteFsm::new(timers)),
             },
             ctx,
@@ -952,6 +977,7 @@ impl TransactionManager {
         ServerTransactionHandle {
             manager: self.clone(),
             key,
+            retransmission: false,
         }
     }
 
@@ -1621,11 +1647,11 @@ impl TransactionManager {
     pub async fn send_provisional(&self, key: &TransactionKey, mut response: Response) {
         if let Some(mut entry) = self.inner.server.get_mut(key) {
             crate::via::stamp_via(&mut response, entry.ctx.peer());
-            let mut prack_call = None;
+            let mut indexed_call = None;
             let actions = match &mut entry.kind {
                 ServerKind::Invite(fsm) => {
                     let actions = fsm.on_event(ServerInviteEvent::SendProvisional(response));
-                    prack_call = fsm.prack_call_id().cloned();
+                    indexed_call = fsm.indexed_call_id().cloned();
                     actions
                 }
                 ServerKind::NonInvite(fsm) => map_server_actions(
@@ -1633,14 +1659,48 @@ impl TransactionManager {
                 ),
             };
             drop(entry);
-            if let Some(call_id) = prack_call {
-                let mut keys = self.inner.prack_calls.entry(call_id).or_default();
-                if !keys.contains(key) {
-                    keys.push(key.clone());
-                }
+            if let Some(call_id) = indexed_call {
+                self.index_invite(call_id, key);
             }
             self.apply_server_actions(key, actions).await;
         }
+    }
+
+    fn index_invite(&self, call_id: SmolStr, key: &TransactionKey) {
+        let mut keys = self.inner.invite_calls.entry(call_id).or_default();
+        if !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+
+    /// The ACK to a 2xx: the 2xx is no longer sent again. `true` when an
+    /// earlier ACK already acknowledged it, and the transaction user has seen
+    /// one; `false` for the first, and for an ACK that matches no 2xx.
+    ///
+    /// [`receive_request`](Self::receive_request) does this for an ACK. Call
+    /// it for one that is not passed there, or the 2xx is repeated for 64·T1.
+    pub async fn success_ack_received(&self, ack: &Request) -> bool {
+        let Some(call_id) = siphon_parse::header(ack.headers(), "Call-ID") else {
+            return false;
+        };
+        let keys = match self.inner.invite_calls.get(call_id.as_str()) {
+            Some(keys) => keys.clone(),
+            None => return false,
+        };
+        for key in keys {
+            let Some(mut entry) = self.inner.server.get_mut(&key) else {
+                continue;
+            };
+            let ServerKind::Invite(fsm) = &mut entry.kind else {
+                continue;
+            };
+            if let Some(matched) = fsm.on_success_ack(ack) {
+                drop(entry);
+                self.apply_server_actions(&key, matched.actions).await;
+                return matched.repeated;
+            }
+        }
+        false
     }
 
     /// A PRACK (RFC 3262 §3) for one of this node's reliable provisionals,
@@ -1666,7 +1726,7 @@ impl TransactionManager {
         let Some(call_id) = siphon_parse::header(prack.headers(), "Call-ID") else {
             return false;
         };
-        let keys = match self.inner.prack_calls.get(call_id.as_str()) {
+        let keys = match self.inner.invite_calls.get(call_id.as_str()) {
             Some(keys) => keys.clone(),
             None => return false,
         };
@@ -1720,13 +1780,13 @@ impl TransactionManager {
         }
     }
 
-    /// Removes a server transaction, and its PRACK index entry if it has one.
+    /// Removes a server transaction, and its Call-ID index entry if it has one.
     fn remove_server_entry(&self, key: &TransactionKey) -> Option<ServerEntry> {
         let (_, entry) = self.inner.server.remove(key)?;
         if let ServerKind::Invite(fsm) = &entry.kind {
-            if let Some(call_id) = fsm.prack_call_id() {
+            if let Some(call_id) = fsm.indexed_call_id() {
                 self.inner
-                    .prack_calls
+                    .invite_calls
                     .remove_if_mut(call_id.as_str(), |_, keys| {
                         keys.retain(|k| k != key);
                         keys.is_empty()
@@ -1756,8 +1816,13 @@ impl TransactionManager {
 
         if let Some(mut entry) = self.inner.server.get_mut(key) {
             crate::via::stamp_via(&mut response, entry.ctx.peer());
+            let mut indexed_call = None;
             let actions = match &mut entry.kind {
-                ServerKind::Invite(fsm) => fsm.on_event(ServerInviteEvent::SendFinal(response)),
+                ServerKind::Invite(fsm) => {
+                    let actions = fsm.on_event(ServerInviteEvent::SendFinal(response));
+                    indexed_call = fsm.indexed_call_id().cloned();
+                    actions
+                }
                 ServerKind::NonInvite(fsm) => {
                     map_server_actions(fsm.on_event(ServerNonInviteEvent::SendFinal(response)))
                 }
@@ -1772,6 +1837,9 @@ impl TransactionManager {
             );
 
             drop(entry);
+            if let Some(call_id) = indexed_call {
+                self.index_invite(call_id, key);
+            }
             self.apply_server_actions(key, actions).await;
         }
     }
@@ -1784,17 +1852,20 @@ impl TransactionManager {
     /// the caller must **not** pass it to the transaction user.
     ///
     /// Returns `false` when nothing matched, which is the caller's cue to
-    /// dispatch it. The common case is an ACK to a **2xx**: `send_final`
-    /// terminates the server transaction the moment it sends one, so no
-    /// entry survives to absorb the ACK, and the TU is the only layer that
-    /// can handle it (it carries the answer to a delayed offer, among other
-    /// things). A stray or spoofed ACK matching nothing also lands here, so
+    /// dispatch it. The common case is an ACK to a **2xx**, which only the TU
+    /// can handle (it carries the answer to a delayed offer, among other
+    /// things). It has a branch of its own; one that reuses the INVITE's is
+    /// not absorbed either. Pass it to
+    /// [`receive_request`](Self::receive_request) or
+    /// [`success_ack_received`](Self::success_ack_received), which stop the
+    /// repeats of the 2xx. A stray or spoofed ACK matching nothing also lands here, so
     /// dispatch remains the caller's decision rather than this layer's.
     pub async fn ack_received(&self, key: &TransactionKey) -> bool {
         let Some(mut entry) = self.inner.server.get_mut(key) else {
             return false;
         };
         let actions = match &mut entry.kind {
+            ServerKind::Invite(fsm) if fsm.state() == ServerInviteState::Accepted => return false,
             ServerKind::Invite(fsm) => fsm.on_event(ServerInviteEvent::ReceiveAck),
             ServerKind::NonInvite(fsm) => {
                 map_server_actions(fsm.on_event(ServerNonInviteEvent::AckReceived))
@@ -1838,6 +1909,7 @@ impl TransactionManager {
 pub struct ServerTransactionHandle {
     manager: TransactionManager,
     key: TransactionKey,
+    retransmission: bool,
 }
 
 impl ServerTransactionHandle {
@@ -1856,6 +1928,13 @@ impl ServerTransactionHandle {
 
     pub fn key(&self) -> &TransactionKey {
         &self.key
+    }
+
+    /// Whether the request that gave this handle repeats one already
+    /// received (RFC 3261 §17.2). The transaction layer has answered it;
+    /// passing it to the transaction user would handle it twice.
+    pub fn is_retransmission(&self) -> bool {
+        self.retransmission
     }
 
     /// See [`TransactionManager::ack_received`]: `true` means the ACK was
@@ -2210,10 +2289,8 @@ mod tests {
         );
     }
 
-    /// The mirror case, and the one the return value exists for. A 2xx
-    /// terminates the server transaction as it is sent, so nothing is
-    /// left to absorb its ACK: that ACK is end-to-end and only the
-    /// transaction user can handle it (it carries the answer to a
+    /// The mirror case, and the one the return value exists for. The ACK to
+    /// a 2xx is end-to-end and only the transaction user can handle it (it carries the answer to a
     /// delayed offer, among other things). Reporting `false` is what
     /// lets a caller dispatch it without also dispatching the absorbed
     /// population.
@@ -2230,7 +2307,7 @@ mod tests {
 
         assert!(
             !handle.ack_received().await,
-            "a 2xx terminates the server transaction, so its ACK is the TU's to handle"
+            "the ACK to a 2xx is the TU's to handle"
         );
     }
 
@@ -3133,8 +3210,8 @@ mod tests {
 
         handle.send_final(build_response(200)).await;
         assert!(
-            manager.inner.prack_calls.is_empty(),
-            "let go with the transaction"
+            !manager.inner.invite_calls.is_empty(),
+            "kept for the ACK to the 2xx"
         );
         assert!(
             !manager
@@ -3165,5 +3242,142 @@ mod tests {
         assert_eq!(manager.inner.server.len(), 1, "a new transaction");
         again.send_final_stateless(build_response(503)).await;
         assert_eq!(dispatcher.sent.lock().await.len(), 2);
+    }
+
+    fn call(method: Method, branch: &str, to: &str) -> Request {
+        let cseq = format!("7 {}", method.as_str());
+        let mut request = build_client_request(method, branch);
+        let headers = request.headers_mut();
+        for (name, value) in [
+            ("Call-ID", "accepted@h"),
+            ("CSeq", cseq.as_str()),
+            (
+                "From",
+                "\"A; tag=x\" <sip:a@example.com;tag=uri>;tag=caller",
+            ),
+            ("To", to),
+        ] {
+            headers.set_or_push(name, value).unwrap();
+        }
+        request
+    }
+
+    fn ok() -> Response {
+        let mut response = build_response(200);
+        response
+            .headers_mut()
+            .set_or_push("To", "<sip:b@example.com>;tag=callee")
+            .unwrap();
+        response
+    }
+
+    async fn accepted_call(
+        kind: TransportKind,
+    ) -> (Arc<TestDispatcher>, TransactionManager, TransportContext) {
+        let dispatcher = Arc::new(TestDispatcher::default());
+        let manager = TransactionManager::new(dispatcher.clone());
+        let ctx = TransportContext::new(kind, "127.0.0.1:5060".parse().unwrap(), None);
+        let invite = call(Method::Invite, "z9hG4bKinv", "<sip:b@example.com>");
+        let handle = manager.receive_request(invite, ctx.clone()).await;
+        assert!(!handle.is_retransmission());
+        handle.send_final(ok()).await;
+        (dispatcher, manager, ctx)
+    }
+
+    /// A lost 2xx must not turn the retransmitted INVITE into a second call.
+    #[tokio::test(start_paused = true)]
+    async fn an_invite_repeated_after_the_2xx_is_absorbed() {
+        for kind in [TransportKind::Udp, TransportKind::Tcp] {
+            let (_, manager, ctx) = accepted_call(kind).await;
+            let again = call(Method::Invite, "z9hG4bKinv", "<sip:b@example.com>");
+            time::sleep(Duration::from_secs(31)).await;
+            assert!(manager
+                .receive_request(again.clone(), ctx.clone())
+                .await
+                .is_retransmission());
+            assert_eq!(manager.inner.server.len(), 1);
+
+            time::sleep(Duration::from_secs(2)).await;
+            assert!(manager.inner.server.is_empty(), "Timer L ends it");
+            assert!(manager.inner.invite_calls.is_empty());
+        }
+    }
+
+    /// RFC 3261 §13.3.1.4: from T1, doubling to T2, for 64·T1, whatever the
+    /// transport.
+    #[tokio::test(start_paused = true)]
+    async fn a_2xx_is_repeated_until_timer_l_without_an_ack() {
+        for kind in [TransportKind::Udp, TransportKind::Tcp] {
+            let (dispatcher, _manager, _) = accepted_call(kind).await;
+            time::sleep(Duration::from_millis(3600)).await;
+            assert_eq!(dispatcher.sent.lock().await.len(), 4, "0, 0.5, 1.5, 3.5 s");
+            time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(dispatcher.sent.lock().await.len(), 11);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_ack_stops_the_2xx_and_reaches_the_tu_once() {
+        let (dispatcher, manager, ctx) = accepted_call(TransportKind::Udp).await;
+        let other = call(Method::Ack, "z9hG4bKx", "<sip:b@example.com>;tag=other");
+        assert!(!manager
+            .receive_request(other, ctx.clone())
+            .await
+            .is_retransmission());
+        time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            dispatcher.sent.lock().await.len(),
+            2,
+            "another dialog's ACK stops nothing"
+        );
+
+        // Its own branch, or against RFC 3261 the INVITE's.
+        let ack = call(Method::Ack, "z9hG4bKinv", "<sip:b@example.com>;tag=callee");
+        assert!(!manager
+            .receive_request(ack, ctx.clone())
+            .await
+            .is_retransmission());
+        let ack = call(Method::Ack, "z9hG4bKack", "<sip:b@example.com>;tag=callee");
+        assert!(manager.receive_request(ack, ctx).await.is_retransmission());
+
+        time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(dispatcher.sent.lock().await.len(), 2);
+        assert_eq!(manager.inner.server.len(), 1, "an ACK opens no transaction");
+    }
+
+    #[tokio::test]
+    async fn a_second_final_after_a_2xx_is_not_sent() {
+        let (dispatcher, manager, _) = accepted_call(TransportKind::Udp).await;
+        let key = TransactionKey::new("z9hG4bKinv", Method::Invite, true);
+        manager.send_final(&key, build_response(487)).await;
+        assert_eq!(dispatcher.sent.lock().await.len(), 1);
+    }
+
+    /// Transactions that only wait out Timer L make room before a call that
+    /// is still ringing, however old it is.
+    #[tokio::test]
+    async fn an_acked_2xx_is_evicted_before_a_ringing_call() {
+        let manager = TransactionManager::with_limits(
+            Arc::new(TestDispatcher::default()),
+            TransactionLimits::new(2, 2),
+        );
+        let ctx =
+            TransportContext::new(TransportKind::Udp, "127.0.0.1:5060".parse().unwrap(), None);
+        let ringing = invite_with("z9hG4bKringing", "ringing@h", false);
+        manager.receive_request(ringing, ctx.clone()).await;
+        let invite = call(Method::Invite, "z9hG4bKinv", "<sip:b@example.com>");
+        let handle = manager.receive_request(invite, ctx.clone()).await;
+        handle.send_final(ok()).await;
+        let ack = call(Method::Ack, "z9hG4bKack", "<sip:b@example.com>;tag=callee");
+        manager.receive_request(ack, ctx.clone()).await;
+
+        let third = invite_with("z9hG4bKthird", "third@h", false);
+        manager.receive_request(third, ctx).await;
+        assert!(manager.inner.server.contains_key(&TransactionKey::new(
+            "z9hG4bKringing",
+            Method::Invite,
+            true
+        )));
+        assert!(!manager.inner.server.contains_key(handle.key()));
     }
 }

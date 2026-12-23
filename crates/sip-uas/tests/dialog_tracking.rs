@@ -488,3 +488,35 @@ async fn invite_2xx_uses_server_header_and_advertises_allow() {
         );
     }
 }
+
+/// The 200 is lost and the client sends its INVITE again: one call, one
+/// dialog, and the handler is not asked twice (RFC 6026 §7.1).
+#[tokio::test(flavor = "current_thread")]
+async fn an_invite_retransmitted_after_the_200_opens_no_second_dialog() {
+    let dispatcher = Arc::new(CapturingDispatcher::default());
+    let txm = Arc::new(TransactionManager::new(dispatcher.clone()));
+    let handler = Arc::new(RecordingHandler::new());
+    let uas = Arc::new(
+        IntegratedUAS::builder()
+            .local_uri("sip:5000@127.0.0.1:5070")
+            .unwrap()
+            .local_addr("127.0.0.1:5070")
+            .unwrap()
+            .transaction_manager(Arc::clone(&txm))
+            .dispatcher(dispatcher.clone() as Arc<dyn TransportDispatcher>)
+            .request_handler(handler.clone() as Arc<dyn UasRequestHandler>)
+            .build()
+            .unwrap(),
+    );
+    handler.install(Arc::clone(&uas)).await;
+
+    let invite = make_invite();
+    let handle = txm.receive_request(invite.clone(), ctx()).await;
+    uas.dispatch(&invite, handle, &ctx()).await.unwrap();
+    assert!(handler.accepted.lock().await.take().is_some());
+
+    let handle = txm.receive_request(invite.clone(), ctx()).await;
+    uas.dispatch(&invite, handle, &ctx()).await.unwrap();
+    assert!(handler.accepted.lock().await.is_none(), "asked again");
+    assert_eq!(uas.dialog_manager().count(), 1);
+}

@@ -723,6 +723,7 @@ async fn handle_packet(
             // answers `501` to any method it does not know. An ACK must
             // never draw a response (RFC 3261 §17.1.1.3), so falling
             // through would be a protocol violation, not a fix.
+            transaction_mgr.success_ack_received(&req).await;
             if let Some(branch) = request_branch_id(&req) {
                 let key = TransactionKey::new(branch, Method::Invite, true);
                 let _absorbed = transaction_mgr.ack_received(&key).await;
@@ -733,6 +734,11 @@ async fn handle_packet(
         let handle = transaction_mgr
             .receive_request(req.clone(), ctx.clone())
             .await;
+
+        // Answered by the transaction layer; a handler would handle it twice.
+        if handle.is_retransmission() {
+            return;
+        }
 
         // Dispatch to appropriate handler
         let dispatcher = dispatcher.clone();
