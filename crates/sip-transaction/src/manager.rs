@@ -870,19 +870,12 @@ impl TransactionManager {
         request: Request,
         ctx: TransportContext,
     ) -> ServerTransactionHandle {
-        let branch = request_branch_id(&request).unwrap_or_else(crate::generate_branch_id);
-        let key = TransactionKey {
-            branch,
-            method: request.method().clone(),
-            is_server: true,
-        };
+        let key = TransactionKey::from_request(&request, true).unwrap_or_else(|| {
+            TransactionKey::server(crate::generate_branch_id(), "", request.method().clone())
+        });
 
         if request.method() == &Method::Ack {
-            let invite_key = TransactionKey {
-                branch: key.branch.clone(),
-                method: Method::Invite,
-                is_server: true,
-            };
+            let invite_key = key.with_method(Method::Invite);
             if let Some(mut entry) = self.inner.server.get_mut(&invite_key) {
                 match &mut entry.kind {
                     ServerKind::Invite(fsm) if fsm.state() != ServerInviteState::Accepted => {
@@ -922,11 +915,7 @@ impl TransactionManager {
 
         // If a CANCEL arrives, notify the matching INVITE transaction (if any).
         if request.method().as_str() == "CANCEL" {
-            let invite_key = TransactionKey {
-                branch: key.branch.clone(),
-                method: Method::Invite,
-                is_server: true,
-            };
+            let invite_key = key.with_method(Method::Invite);
             if let Some(mut entry) = self.inner.server.get_mut(&invite_key) {
                 if let ServerKind::Invite(fsm) = &mut entry.kind {
                     let actions = fsm.on_event(ServerInviteEvent::ReceiveCancel);
@@ -1029,11 +1018,7 @@ impl TransactionManager {
         let branch = request_branch_id(&request)
             .ok_or_else(|| anyhow!("missing Via branch for client transaction"))?;
         let method = request.method().clone();
-        let key = TransactionKey {
-            branch: branch.clone(),
-            method: method.clone(),
-            is_server: false,
-        };
+        let key = TransactionKey::client(branch.clone(), method.clone());
 
         // Debug: Log transaction creation
         debug!(
@@ -1111,11 +1096,7 @@ impl TransactionManager {
         };
 
         // Build transaction key (is_server=false for client transactions)
-        let key = TransactionKey {
-            branch: branch.clone(),
-            method: method.clone(),
-            is_server: false,
-        };
+        let key = TransactionKey::client(branch.clone(), method.clone());
 
         // Debug: Log transaction matching attempt
         let has_transaction = self.inner.client.contains_key(&key);
@@ -2318,7 +2299,7 @@ mod tests {
     async fn ack_matching_no_transaction_reports_that_nothing_absorbed_it() {
         let dispatcher = Arc::new(TestDispatcher::default());
         let manager = TransactionManager::new(dispatcher);
-        let key = TransactionKey::new("z9hG4bK-nosuchbranch", Method::Invite, true);
+        let key = TransactionKey::server("z9hG4bK-nosuchbranch", "host.invalid", Method::Invite);
 
         assert!(
             !manager.ack_received(&key).await,
@@ -3081,11 +3062,7 @@ mod tests {
         }
 
         // Verify first transaction exists
-        let first_key = TransactionKey {
-            branch: SmolStr::new("z9hG4bKorder0"),
-            method: Method::Options,
-            is_server: true,
-        };
+        let first_key = TransactionKey::server("z9hG4bKorder0", "host", Method::Options);
         assert!(manager.inner.server.contains_key(&first_key));
 
         // Add one more - should evict the oldest (first one)
@@ -3103,11 +3080,7 @@ mod tests {
         assert!(!manager.inner.server.contains_key(&first_key));
 
         // Last transaction should exist
-        let last_key = TransactionKey {
-            branch: SmolStr::new("z9hG4bKorder3"),
-            method: Method::Options,
-            is_server: true,
-        };
+        let last_key = TransactionKey::server("z9hG4bKorder3", "host", Method::Options);
         assert!(manager.inner.server.contains_key(&last_key));
     }
 
@@ -3348,7 +3321,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_final_after_a_2xx_is_not_sent() {
         let (dispatcher, manager, _) = accepted_call(TransportKind::Udp).await;
-        let key = TransactionKey::new("z9hG4bKinv", Method::Invite, true);
+        let key = TransactionKey::server("z9hG4bKinv", "host.invalid", Method::Invite);
         manager.send_final(&key, build_response(487)).await;
         assert_eq!(dispatcher.sent.lock().await.len(), 1);
     }
@@ -3373,11 +3346,43 @@ mod tests {
 
         let third = invite_with("z9hG4bKthird", "third@h", false);
         manager.receive_request(third, ctx).await;
-        assert!(manager.inner.server.contains_key(&TransactionKey::new(
+        assert!(manager.inner.server.contains_key(&TransactionKey::server(
             "z9hG4bKringing",
-            Method::Invite,
-            true
+            "host.invalid",
+            Method::Invite
         )));
         assert!(!manager.inner.server.contains_key(handle.key()));
+    }
+
+    /// `request`, with `sent_by` in its Via.
+    fn sent_by(mut request: Request, branch: &str, sent_by: &str) -> Request {
+        let via = format!("SIP/2.0/UDP {sent_by};branch={branch}");
+        request.headers_mut().set_or_push("Via", via).unwrap();
+        request
+    }
+
+    /// RFC 3261 §17.2.3: the sent-by is part of the match, because two clients may pick the same
+    /// branch.
+    #[tokio::test(start_paused = true)]
+    async fn two_clients_with_one_branch_are_two_transactions() {
+        let (dispatcher, manager, ctx) = accepted_call(TransportKind::Udp).await;
+        let to = "<sip:b@example.com>";
+        let other = |method| sent_by(call(method, "z9hG4bKinv", to), "z9hG4bKinv", "other:5060");
+
+        let second = manager
+            .receive_request(other(Method::Invite), ctx.clone())
+            .await;
+        assert!(!second.is_retransmission(), "another client's INVITE");
+        assert_eq!(manager.inner.server.len(), 2);
+        second.send_final(build_response(486)).await;
+        assert_eq!(dispatcher.sent.lock().await.len(), 2);
+
+        // Its ACK and its repeats find its own transaction, whatever the case of the host.
+        let again = sent_by(other(Method::Invite), "z9hG4bKinv", "OTHER:5060");
+        let again = manager.receive_request(again, ctx.clone()).await;
+        assert!(again.is_retransmission());
+        assert_eq!(dispatcher.sent.lock().await.len(), 3);
+        let ack = manager.receive_request(other(Method::Ack), ctx).await;
+        assert_eq!(ack.key(), second.key());
     }
 }

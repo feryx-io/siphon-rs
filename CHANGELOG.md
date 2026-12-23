@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking, siphon-transaction:** `TransactionKey::new` is gone. Use
+  `TransactionKey::client(branch, method)`, or for a server transaction
+  `TransactionKey::from_request(&request, true)`, with `.with_method(Method::Invite)`
+  to get from an ACK or CANCEL to its INVITE. A server key made of a branch
+  alone would no longer match anything.
+
+### Fixed
+
+- siphon-transaction: a server transaction is now matched by the client's
+  sent-by too (RFC 3261 §17.2.3). When two clients picked the same branch, the
+  second one's INVITE was taken for a retransmission of the first and never
+  reached the application, and it was sent the first one's response.
+
 ## [2026-12-23.1] — workspace release
 
 Crate versions in this release: siphon-auth 0.5.0, siphon-registrar 0.4.0,

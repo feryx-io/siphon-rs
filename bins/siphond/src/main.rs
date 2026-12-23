@@ -594,9 +594,7 @@ async fn handle_packet(
     use siphon_core::Method;
     use siphon_core::SipUri;
     use siphon_parse::{header, parse_request, parse_response};
-    use siphon_transaction::{
-        branch_from_via, request_branch_id, TransactionKey, TransportContext,
-    };
+    use siphon_transaction::{branch_from_via, TransactionKey, TransportContext};
 
     // Try parsing as a request
     if let Some(req) = parse_request(packet.payload()) {
@@ -724,8 +722,8 @@ async fn handle_packet(
             // never draw a response (RFC 3261 §17.1.1.3), so falling
             // through would be a protocol violation, not a fix.
             transaction_mgr.success_ack_received(&req).await;
-            if let Some(branch) = request_branch_id(&req) {
-                let key = TransactionKey::new(branch, Method::Invite, true);
+            if let Some(key) = TransactionKey::from_request(&req, true) {
+                let key = key.with_method(Method::Invite);
                 let _absorbed = transaction_mgr.ack_received(&key).await;
             }
             return;
