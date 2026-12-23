@@ -111,8 +111,8 @@
 //! let response = create_200_ok();
 //! let actions = fsm.on_event(ServerInviteEvent::SendFinal(response));
 //!
-//! // For UDP, Timer G starts retransmitting 200 OK until ACK arrives
-//! // For TCP, no retransmissions - ACK expected once
+//! // The 200 is sent again until `on_success_ack` sees its ACK, on every
+//! // transport, and retransmitted INVITEs are absorbed until Timer L.
 //! ```
 //!
 //! # Timer Behavior by FSM
@@ -134,6 +134,7 @@
 //! - **Timer G**: Response retransmission (0 for TCP/TLS, T1→T2 exponential for UDP)
 //! - **Timer H**: Wait for ACK (64*T1 = 32s for all transports)
 //! - **Timer I**: Wait for ACK retransmissions (0 for TCP/TLS, T4=5s for UDP)
+//! - **Timer L**: Absorb INVITE retransmissions after a 2xx (64*T1 = 32s for all transports)
 //!
 //! # State Transition Diagrams
 //!
@@ -263,17 +264,24 @@
 //!                         | Timer I
 //!                         v
 //!                    +------------+
-//!                    | Terminated |<---+
-//!                    +------------+    |
-//!                         ^            | send 2xx response
-//!                         +------------+ (immediate)
+//!                    | Terminated |
+//!                    +------------+
+//!                         ^
+//!                         | Timer L
+//!                    +------------+
+//!                    |            |<------+
+//!                    |  Accepted  |       | resend 2xx until its ACK
+//!                    |            |-------+
+//!                    +------------+
+//!                         ^
+//!                         | send 2xx response (from Proceeding)
 //! ```
 //!
 //! # RFC 3261 Compliance
 //!
 //! These FSMs strictly follow RFC 3261 state machine diagrams:
 //! - Figure 5: Client INVITE transaction
-//! - Figure 6: Server INVITE transaction
+//! - Figure 6: Server INVITE transaction, with the Accepted state of RFC 6026
 //! - Figure 7: Client non-INVITE transaction (implied)
 //! - Figure 8: Server non-INVITE transaction (implied)
 //!
@@ -407,6 +415,15 @@ pub enum ServerInviteAction {
     Terminate {
         reason: SmolStr,
     },
+}
+
+/// An ACK that [`ServerInviteFsm::on_success_ack`] matched to a 2xx.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuccessAck {
+    /// An earlier ACK already acknowledged it. The client sends one for every
+    /// copy of the 2xx it receives; the transaction user needs only the first.
+    pub repeated: bool,
+    pub actions: Vec<ServerInviteAction>,
 }
 
 /// A provisional is reliable only when it carries both `Require: 100rel`
@@ -1023,6 +1040,14 @@ pub enum TransportKind {
 /// sent and whatever waits behind it goes out; the request is not
 /// rejected, as RFC 3262 suggests, because the transaction user is
 /// relaying a call that may still be answered.
+///
+/// A 2xx moves it to `Accepted` (RFC 6026 §7.1), where it absorbs
+/// retransmissions of the INVITE until Timer L: one that found no
+/// transaction would reach the transaction user as a second call. It also
+/// repeats the 2xx (RFC 3261 §13.3.1.4) until
+/// [`on_success_ack`](Self::on_success_ack) sees the ACK. RFC 3261 gives that
+/// job to the UAS core; it is done here because the timers and the response
+/// are here, and no transaction user has to remember it.
 pub struct ServerInviteFsm {
     state: crate::ServerInviteState,
     timers: TransportAwareTimers,
@@ -1033,6 +1058,9 @@ pub struct ServerInviteFsm {
     requires_100rel: bool,
     call_id: Option<SmolStr>,
     invite_cseq: Option<u32>,
+    from_tag: Option<SmolStr>,
+    /// The 2xx sent, while in `Accepted`.
+    accepted: Option<AcceptedFinal>,
     /// The RSeq this transaction gives its next reliable provisional.
     next_rseq: u32,
     /// The highest RSeq PRACKed, so that a repeated PRACK is answered too.
@@ -1051,6 +1079,32 @@ struct OutstandingProvisional {
     bytes: Bytes,
     interval: Duration,
     has_body: bool,
+}
+
+/// A 2xx that was sent.
+struct AcceptedFinal {
+    bytes: Bytes,
+    to_tag: Option<SmolStr>,
+    interval: Duration,
+    acked: bool,
+    /// Cleared once the ACK arrives or a reliable transport fails.
+    repeating: bool,
+}
+
+/// The `tag` parameter of a From or To header.
+fn tag_of(headers: &siphon_core::Headers, name: &str) -> Option<SmolStr> {
+    let value = siphon_parse::header(headers, name)?;
+    // Past the URI, whose own parameters are not the header's.
+    let params = match value.rfind('>') {
+        Some(end) => &value[end + 1..],
+        None => value.as_str(),
+    };
+    params.split(';').skip(1).find_map(|param| {
+        let (name, tag) = param.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("tag")
+            .then(|| SmolStr::new(tag.trim()))
+    })
 }
 
 /// An RSeq's first value (RFC 3262 §3: between 1 and 2**31 - 1), with
@@ -1096,6 +1150,8 @@ impl ServerInviteFsm {
             requires_100rel: false,
             call_id: None,
             invite_cseq: None,
+            from_tag: None,
+            accepted: None,
             next_rseq: first_rseq(),
             last_pracked: None,
             sent_reliable: false,
@@ -1140,6 +1196,44 @@ impl ServerInviteFsm {
         }
     }
 
+    /// The Call-ID under which later requests of the dialog, a PRACK or the
+    /// ACK to a 2xx, have to find this transaction.
+    pub(crate) fn indexed_call_id(&self) -> Option<&SmolStr> {
+        if self.sent_reliable || self.accepted.is_some() {
+            self.call_id.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Whether a 2xx was sent and acknowledged, so that only absorbing
+    /// retransmissions is left to do.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.accepted.as_ref().is_some_and(|sent| sent.acked)
+    }
+
+    /// The ACK to a 2xx. It is a transaction of its own with its own branch
+    /// (RFC 3261 §13.2.2.4), so it is matched by what identifies the dialog
+    /// and the INVITE: Call-ID, CSeq number and both tags. `None` when it
+    /// does not acknowledge this transaction's 2xx.
+    pub fn on_success_ack(&mut self, ack: &Request) -> Option<SuccessAck> {
+        let headers = ack.headers();
+        let sent = self.accepted.as_mut()?;
+        if siphon_parse::header(headers, "Call-ID") != self.call_id.as_ref()
+            || siphon_parse::header(headers, "CSeq").and_then(|v| cseq_number(v))
+                != self.invite_cseq
+            || tag_of(headers, "From") != self.from_tag
+            || tag_of(headers, "To") != sent.to_tag
+        {
+            return None;
+        }
+        sent.repeating = false;
+        Some(SuccessAck {
+            repeated: std::mem::replace(&mut sent.acked, true),
+            actions: vec![ServerInviteAction::Cancel(TransactionTimer::SuccessRepeat)],
+        })
+    }
+
     /// Handles an INVITE server-side event and yields actions.
     pub fn on_event(&mut self, event: ServerInviteEvent) -> Vec<ServerInviteAction> {
         use crate::ServerInviteState::*;
@@ -1157,10 +1251,10 @@ impl ServerInviteFsm {
                 Proceeding,
                 ServerInviteEvent::TimerFired(TransactionTimer::ReliableProvisionalTimeout),
             ) => self.reliable_timed_out(),
-            // One final per transaction (RFC 3261 Figure 7): once a 3xx-6xx
-            // has gone out, only Timer G resends it. A second final from the
-            // TU, e.g. a 200 racing the 487 for a CANCEL, is not sent.
-            (Completed | Confirmed, ServerInviteEvent::SendFinal(resp)) => {
+            // One final per transaction (RFC 3261 Figure 7): once one has
+            // gone out, only this transaction resends it. A second final from
+            // the TU, e.g. a 200 racing the 487 for a CANCEL, is not sent.
+            (Completed | Confirmed | Accepted, ServerInviteEvent::SendFinal(resp)) => {
                 debug!(
                     code = resp.code(),
                     "dropping a final sent after this transaction's final"
@@ -1177,6 +1271,21 @@ impl ServerInviteFsm {
             (Confirmed, ServerInviteEvent::TimerFired(TransactionTimer::I)) => {
                 self.handle_timer_i()
             }
+            (Accepted, ServerInviteEvent::TimerFired(TransactionTimer::SuccessRepeat)) => {
+                self.repeat_success()
+            }
+            (Accepted, ServerInviteEvent::TimerFired(TransactionTimer::L)) => self.handle_timer_l(),
+            // RFC 6026 §7.1: the transaction stays, to absorb the INVITE's
+            // retransmissions. A broken connection is not worth repeating
+            // the 2xx on; a datagram may still get through.
+            (Accepted, ServerInviteEvent::TransportError) => {
+                if self.timers.transport().is_reliable() {
+                    if let Some(sent) = &mut self.accepted {
+                        sent.repeating = false;
+                    }
+                }
+                Vec::new()
+            }
             (_, ServerInviteEvent::TransportError) => self.handle_transport_error(),
             (_, ServerInviteEvent::TimerFired(_)) => Vec::new(),
             (_, ServerInviteEvent::ReceiveAck) => Vec::new(),
@@ -1190,6 +1299,7 @@ impl ServerInviteFsm {
             self.requires_100rel = requires_100rel(invite);
             self.call_id = siphon_parse::header(invite.headers(), "Call-ID").cloned();
             self.invite_cseq = invite.headers().get("CSeq").and_then(cseq_number);
+            self.from_tag = tag_of(invite.headers(), "From");
         }
         Vec::new()
     }
@@ -1365,14 +1475,27 @@ impl ServerInviteFsm {
         let bytes = serialize_response(&response);
         self.last_response = Some(bytes.clone());
         if (200..=299).contains(&code) {
-            self.state = crate::ServerInviteState::Terminated;
+            self.state = crate::ServerInviteState::Accepted;
+            let interval = self.timers.duration(TransactionTimer::SuccessRepeat);
+            self.accepted = Some(AcceptedFinal {
+                bytes: bytes.clone(),
+                to_tag: tag_of(response.headers(), "To"),
+                interval,
+                acked: false,
+                repeating: true,
+            });
             vec![
                 ServerInviteAction::Transmit {
                     bytes,
                     transport: TransportKind::Udp,
                 },
-                ServerInviteAction::Terminate {
-                    reason: SmolStr::new("2xx sent"),
+                ServerInviteAction::Schedule {
+                    timer: TransactionTimer::SuccessRepeat,
+                    duration: interval,
+                },
+                ServerInviteAction::Schedule {
+                    timer: TransactionTimer::L,
+                    duration: self.timers.duration(TransactionTimer::L),
                 },
             ]
         } else {
@@ -1401,6 +1524,37 @@ impl ServerInviteFsm {
 
             actions
         }
+    }
+
+    fn repeat_success(&mut self) -> Vec<ServerInviteAction> {
+        let t2 = self.timers.duration(TransactionTimer::T2);
+        let Some(sent) = self.accepted.as_mut().filter(|sent| sent.repeating) else {
+            return Vec::new();
+        };
+        sent.interval = (sent.interval * 2).min(t2);
+        vec![
+            ServerInviteAction::Transmit {
+                bytes: sent.bytes.clone(),
+                transport: TransportKind::Udp,
+            },
+            ServerInviteAction::Schedule {
+                timer: TransactionTimer::SuccessRepeat,
+                duration: sent.interval,
+            },
+        ]
+    }
+
+    fn handle_timer_l(&mut self) -> Vec<ServerInviteAction> {
+        self.state = crate::ServerInviteState::Terminated;
+        if !self.is_settled() {
+            warn!(call_id = ?self.call_id, "a 2xx to an INVITE was never ACKed");
+        }
+        vec![
+            ServerInviteAction::Cancel(TransactionTimer::SuccessRepeat),
+            ServerInviteAction::Terminate {
+                reason: SmolStr::new("Timer L expired"),
+            },
+        ]
     }
 
     fn handle_ack(&mut self) -> Vec<ServerInviteAction> {
@@ -1846,10 +2000,16 @@ mod tests {
         let mut fsm = ServerInviteFsm::new(timers);
         fsm.on_event(ServerInviteEvent::ReceiveInvite(sample_invite()));
         let actions = fsm.on_event(ServerInviteEvent::SendFinal(sample_response(200)));
-        assert!(matches!(fsm.state, crate::ServerInviteState::Terminated));
+        assert!(matches!(fsm.state, crate::ServerInviteState::Accepted));
         assert!(actions
             .iter()
             .any(|a| matches!(a, ServerInviteAction::Transmit { .. })));
+        assert!(
+            fsm.on_retransmit().is_empty(),
+            "a retransmitted INVITE is absorbed"
+        );
+        fsm.on_event(ServerInviteEvent::TimerFired(TransactionTimer::L));
+        assert!(matches!(fsm.state, crate::ServerInviteState::Terminated));
     }
 
     #[test]
@@ -2049,7 +2209,7 @@ mod tests {
 
         let actions = fsm.on_prack(rseq, 7).unwrap();
         assert!(sent(&actions)[0].starts_with("SIP/2.0 200"));
-        assert_eq!(fsm.state(), crate::ServerInviteState::Terminated);
+        assert_eq!(fsm.state(), crate::ServerInviteState::Accepted);
     }
 
     /// A provisional without a session description does not hold the 2xx;

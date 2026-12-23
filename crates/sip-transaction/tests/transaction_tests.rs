@@ -558,7 +558,7 @@ fn server_invite_timer_i_termination() {
 }
 
 #[test]
-fn server_invite_2xx_immediate_termination() {
+fn server_invite_2xx_enters_accepted() {
     let invite = sample_invite();
     let mut fsm = ServerInviteFsm::new(TransportAwareTimers::new(Transport::Udp));
 
@@ -567,7 +567,7 @@ fn server_invite_2xx_immediate_termination() {
 
     assert!(matches!(
         fsm.state(),
-        siphon_transaction::ServerInviteState::Terminated
+        siphon_transaction::ServerInviteState::Accepted
     ));
     assert!(
         actions
