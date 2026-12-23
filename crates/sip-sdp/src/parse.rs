@@ -109,14 +109,16 @@ pub fn parse_sdp_with_limits(
     }
 
     // Parse all lines into a structured format first
-    let (remaining, lines) =
-        parse_sdp_lines(input).map_err(|e| ParseError::ParseFailed(e.to_string()))?;
+    // Name the line, never quote the rest: SDP can carry SRTP keys, and callers log errors.
+    let (remaining, lines) = parse_sdp_lines(input)
+        .map_err(|_| ParseError::ParseFailed("unreadable input".to_string()))?;
 
     // Check if there's unparsed input (should be empty or just whitespace)
     if !remaining.trim().is_empty() {
+        let parsed = &input[..input.len() - remaining.len()];
         return Err(ParseError::ParseFailed(format!(
-            "Unparsed input remaining: {}",
-            remaining
+            "line {} is not valid SDP",
+            parsed.matches('\n').count() + 1
         )));
     }
 
@@ -806,6 +808,20 @@ fn parse_rtpmap(value: &str) -> Option<RtpMap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SDP can carry SRTP keys, and callers log parse errors.
+    #[test]
+    fn errors_name_the_line_without_quoting_it() {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nt=0 0\r\n?\r\n\
+                   a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:FAKEKEY\r\n";
+        let error = parse_sdp(sdp).unwrap_err().to_string();
+        assert!(!error.contains("FAKEKEY"), "{error}");
+        assert!(error.contains("line 5"), "{error}");
+
+        // A line that starts well and then goes wrong is still the one named.
+        let error = parse_sdp(&sdp.replace("t=0 0", "t=0 0junk")).unwrap_err();
+        assert!(error.to_string().contains("line 4"), "{error}");
+    }
 
     #[test]
     fn avpf_is_its_own_profile_not_avp_with_a_stray_letter() {
