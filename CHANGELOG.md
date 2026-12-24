@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-24.1] — workspace release
+
+Crate versions in this release: siphon-transport 0.9.3. Every other crate is
+unchanged: siphon-core 0.7.9, siphon-parse 0.4.0, siphon-transaction 0.11.0,
+siphon-dns 0.3.0, siphon-dialog 0.4.0, siphon-auth 0.5.0, siphon-registrar
+0.4.0, siphon-identity 0.3.0, siphon-proxy 0.4.0, siphon-sdp 0.3.3, siphon-uas
+0.8.0, siphon-uac 0.12.0, siphon-observe 0.3.0, siphon-ratelimit 0.4.1,
+siphon-testkit 0.1.1, siphon-hep 0.1.0, siphond 0.7.6.
+
+**Breaking changes:** none.
+
 ### Fixed
 
 - siphon-transport: the TLS, WS and WSS listeners close a connection whose TLS
