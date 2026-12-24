@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- siphon-transport: the TLS, WS and WSS listeners close a connection whose TLS
+  handshake or WebSocket upgrade is not finished after 60 seconds. There was no
+  limit: the Slowloris timeout only started after the handshake, so peers that
+  connected and said nothing could hold all of a listener's 1024 sessions for
+  good.
+
 ## [2026-12-24] — workspace release
 
 Crate versions in this release: siphon-transaction 0.11.0, siphon-proxy
