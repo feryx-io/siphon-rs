@@ -378,7 +378,7 @@ pub use via::stamp_via;
 pub use fsm::{
     ClientAction, ClientInviteAction, ClientInviteEvent, ClientInviteFsm, ClientNonInviteEvent,
     ClientNonInviteFsm, ServerAction, ServerInviteAction, ServerInviteEvent, ServerInviteFsm,
-    ServerNonInviteEvent, ServerNonInviteFsm, TransportKind,
+    ServerNonInviteEvent, ServerNonInviteFsm, TransportKind, UnacknowledgedSuccess,
 };
 pub mod sharding;
 pub use manager::{

@@ -35,7 +35,7 @@ use crate::{
     fsm::{
         ClientAction, ClientInviteAction, ClientInviteEvent, ClientInviteFsm, ClientNonInviteEvent,
         ClientNonInviteFsm, ServerAction, ServerInviteAction, ServerInviteEvent, ServerInviteFsm,
-        ServerNonInviteEvent, ServerNonInviteFsm, TransportKind,
+        ServerNonInviteEvent, ServerNonInviteFsm, TransportKind, UnacknowledgedSuccess,
     },
     metrics::{TransactionMetrics, TransactionOutcome, TransportType},
     request_branch_id,
@@ -510,6 +510,8 @@ struct ManagerInner {
     pool: Arc<ConnectionPool>,
     metrics: TransactionMetrics,
     limits: TransactionLimits,
+    /// Who is told of a 2xx never ACKed.
+    unacknowledged: std::sync::Mutex<Vec<mpsc::UnboundedSender<UnacknowledgedSuccess>>>,
 }
 
 /// Helper to convert TransportKind to Transport for timer calculations
@@ -721,6 +723,7 @@ impl TransactionManager {
                 pool,
                 metrics: TransactionMetrics::new(),
                 limits,
+                unacknowledged: std::sync::Mutex::new(Vec::new()),
             }),
             cmd_tx,
         };
@@ -1147,15 +1150,50 @@ impl TransactionManager {
             let transport_type =
                 TransportType::from(transport_kind_to_transport(entry.ctx.transport));
             self.inner.metrics.record_retransmission(transport_type);
+            let mut unacknowledged = None;
             let actions = match &mut entry.kind {
-                ServerKind::Invite(fsm) => fsm.on_event(ServerInviteEvent::TimerFired(timer)),
+                ServerKind::Invite(fsm) => {
+                    if timer == TransactionTimer::L {
+                        unacknowledged = fsm.unacknowledged();
+                    }
+                    fsm.on_event(ServerInviteEvent::TimerFired(timer))
+                }
                 ServerKind::NonInvite(fsm) => {
                     map_server_actions(fsm.on_event(ServerNonInviteEvent::TimerFired(timer)))
                 }
             };
             drop(entry);
             self.apply_server_actions(&key, actions).await;
+            if let Some(success) = unacknowledged {
+                self.report_unacknowledged(success);
+            }
         }
+    }
+
+    /// Every 2xx to an INVITE that is still not ACKed when the transaction
+    /// ends, 64·T1 after it was sent. Its dialog is up on this side only: the
+    /// transaction user should end it with a BYE (RFC 3261 §13.3.1.4), or a
+    /// call nobody hears stays up until something else notices.
+    ///
+    /// Each call gives a receiver of its own, and each receiver is told of
+    /// every one; a dropped receiver is forgotten.
+    pub fn unacknowledged_successes(&self) -> mpsc::UnboundedReceiver<UnacknowledgedSuccess> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.inner
+            .unacknowledged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
+        rx
+    }
+
+    fn report_unacknowledged(&self, success: UnacknowledgedSuccess) {
+        let mut senders = self
+            .inner
+            .unacknowledged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        senders.retain(|tx| tx.send(success.clone()).is_ok());
     }
 
     async fn handle_client_timer(&self, key: TransactionKey, timer: TransactionTimer) {
@@ -3316,6 +3354,36 @@ mod tests {
         time::sleep(Duration::from_secs(20)).await;
         assert_eq!(dispatcher.sent.lock().await.len(), 2);
         assert_eq!(manager.inner.server.len(), 1, "an ACK opens no transaction");
+    }
+
+    /// RFC 3261 §13.3.1.4: a 2xx never ACKed is the transaction user's to
+    /// end with a BYE, so it is told, once Timer L ends the transaction.
+    #[tokio::test(start_paused = true)]
+    async fn a_2xx_never_acked_is_reported_when_timer_l_fires() {
+        for kind in [TransportKind::Udp, TransportKind::Tcp] {
+            let (_dispatcher, manager, _) = accepted_call(kind).await;
+            let mut unacked = manager.unacknowledged_successes();
+            time::sleep(Duration::from_secs(31)).await;
+            assert!(unacked.try_recv().is_err(), "not before 64·T1");
+            time::sleep(Duration::from_secs(2)).await;
+            let success = unacked.try_recv().expect("reported at Timer L");
+            assert_eq!(success.call_id, "accepted@h");
+            assert_eq!(success.to_tag.as_deref(), Some("callee"));
+            assert_eq!(success.cseq, Some(7));
+            assert_eq!(success.from_tag.as_deref(), Some("caller"));
+            assert!(unacked.try_recv().is_err(), "once");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_acked_2xx_is_not_reported() {
+        let (_dispatcher, manager, ctx) = accepted_call(TransportKind::Udp).await;
+        let mut unacked = manager.unacknowledged_successes();
+        let ack = call(Method::Ack, "z9hG4bKack", "<sip:b@example.com>;tag=callee");
+        manager.receive_request(ack, ctx).await;
+        time::sleep(Duration::from_secs(40)).await;
+        assert!(manager.inner.server.is_empty(), "Timer L ended it");
+        assert!(unacked.try_recv().is_err());
     }
 
     #[tokio::test]

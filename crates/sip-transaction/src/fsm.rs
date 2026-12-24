@@ -1081,6 +1081,22 @@ struct OutstandingProvisional {
     has_body: bool,
 }
 
+/// A 2xx to an INVITE whose ACK never came within 64·T1 (Timer L). The
+/// dialog it opened is confirmed all the same, and RFC 3261 §13.3.1.4 says
+/// the session should be ended with a BYE: the caller may never have heard
+/// the answer, and nobody else will hang the call up. Reported by
+/// [`TransactionManager::unacknowledged_successes`](crate::TransactionManager::unacknowledged_successes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnacknowledgedSuccess {
+    pub call_id: SmolStr,
+    /// The caller's tag, the dialog's remote tag.
+    pub from_tag: Option<SmolStr>,
+    /// The tag this side put on its 2xx, the dialog's local tag.
+    pub to_tag: Option<SmolStr>,
+    /// The INVITE's CSeq number.
+    pub cseq: Option<u32>,
+}
+
 /// A 2xx that was sent.
 struct AcceptedFinal {
     bytes: Bytes,
@@ -1204,6 +1220,19 @@ impl ServerInviteFsm {
         } else {
             None
         }
+    }
+
+    /// The 2xx this transaction sent, when its ACK never came: what the
+    /// transaction user needs to find the dialog and end it with a BYE
+    /// (RFC 3261 §13.3.1.4). `None` before a 2xx and once it is ACKed.
+    pub fn unacknowledged(&self) -> Option<UnacknowledgedSuccess> {
+        let sent = self.accepted.as_ref().filter(|sent| !sent.acked)?;
+        Some(UnacknowledgedSuccess {
+            call_id: self.call_id.clone()?,
+            from_tag: self.from_tag.clone(),
+            to_tag: sent.to_tag.clone(),
+            cseq: self.invite_cseq,
+        })
     }
 
     /// Whether a 2xx was sent and acknowledged, so that only absorbing
