@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- siphon-transaction: `TransactionManager::unacknowledged_successes()` tells
+  the transaction user of every 2xx to an INVITE that was never ACKed, as an
+  `UnacknowledgedSuccess` (Call-ID, both tags, CSeq), when Timer L ends the
+  transaction 64·T1 after it was sent. RFC 3261 §13.3.1.4 says the session
+  should then be ended with a BYE; until now the transaction only logged a
+  warning, and a call whose caller never heard the answer stayed up on the
+  answering side. `ServerInviteFsm::unacknowledged()` gives the same for one
+  transaction.
+
 ### Changed
 
 - **Breaking, siphon-transaction:** `TransactionKey::new` is gone. Use
