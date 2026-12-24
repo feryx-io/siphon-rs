@@ -31,7 +31,7 @@ futures-util = { version = "0.3", optional = true }
 socket2 = "0.5"
 
 [dev-dependencies]
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 bytes = { workspace = true }
 tokio-tungstenite = { version = "0.21" }
 tempfile = "3"

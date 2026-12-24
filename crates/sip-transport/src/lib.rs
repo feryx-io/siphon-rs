@@ -103,6 +103,22 @@ const MAX_CONCURRENT_SESSIONS: usize = 1024;
 /// closed after this. Short and fixed.
 const HANDSHAKE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Waits for a handshake (TLS, WebSocket upgrade), but no longer than the
+/// Slowloris window: a peer that never finishes one would otherwise hold its
+/// session slot for good, since the read loop's own timeout starts after it.
+#[cfg(any(feature = "tls", feature = "ws"))]
+async fn finish_handshake<T, E: Into<anyhow::Error>>(
+    handshake: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    match tokio::time::timeout(HANDSHAKE_IDLE_TIMEOUT, handshake).await {
+        Ok(result) => result.map_err(Into::into),
+        Err(_) => Err(anyhow!(
+            "handshake not finished after {} s",
+            HANDSHAKE_IDLE_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 /// Default idle timeout (seconds) for an **established** stream connection —
 /// one that has framed at least one complete SIP message. Long, because a SIP
 /// trunk keeps its TCP/TLS connection open for the whole life of a call while
@@ -1217,7 +1233,7 @@ where
         max_message_size: Some(MAX_BODY_SIZE),
         ..Default::default()
     };
-    let ws_stream = tokio_tungstenite::accept_hdr_async_with_config(
+    let ws_stream = finish_handshake(tokio_tungstenite::accept_hdr_async_with_config(
         stream,
         |req: &Request, mut resp: tungstenite::handshake::server::Response| {
             // Origin allow-list runs before subprotocol selection: a
@@ -1251,7 +1267,7 @@ where
             Ok(resp)
         },
         Some(ws_config),
-    )
+    ))
     .await?;
 
     let (mut sink, mut stream) = ws_stream.split();
@@ -1540,7 +1556,7 @@ pub async fn run_wss_with_swappable_config_and_policy(
         let acceptor = TlsAcceptor::from(swappable.load_full());
         tokio::spawn(async move {
             let _permit = permit;
-            match acceptor.accept(stream).await {
+            match finish_handshake(acceptor.accept(stream)).await {
                 Ok(tls_stream) => {
                     // Read the verified client certificate (if the
                     // ServerConfig asked for one) before the stream
@@ -1722,7 +1738,7 @@ pub async fn run_tls_with_swappable_config(
         tokio::spawn(
             async move {
                 let _permit = permit;
-                let tls_stream = match acceptor.accept(stream).await {
+                let tls_stream = match finish_handshake(acceptor.accept(stream)).await {
                     Ok(s) => s,
                     Err(e) => {
                         error!(%e, "tls handshake error");
