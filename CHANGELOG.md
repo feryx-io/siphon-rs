@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-24] — workspace release
+
+Crate versions in this release: siphon-transaction 0.11.0, siphon-proxy
+0.4.0, siphon-uas 0.8.0, siphon-uac 0.12.0, siphond 0.7.6. Every other crate
+is unchanged: siphon-core 0.7.9, siphon-parse 0.4.0, siphon-transport 0.9.2,
+siphon-dns 0.3.0, siphon-dialog 0.4.0, siphon-auth 0.5.0, siphon-registrar
+0.4.0, siphon-identity 0.3.0, siphon-sdp 0.3.3, siphon-observe 0.3.0,
+siphon-ratelimit 0.4.1, siphon-testkit 0.1.1, siphon-hep 0.1.0.
+
+**Breaking changes:** `TransactionKey::new` is gone from siphon-transaction
+0.11.0 (below). siphon-proxy 0.4.0, siphon-uas 0.8.0 and siphon-uac 0.12.0
+take its `TransactionManager`, so they follow with a minor version.
+
 ### Added
 
 - siphon-transaction: `TransactionManager::unacknowledged_successes()` tells
