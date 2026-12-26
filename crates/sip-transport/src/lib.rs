@@ -913,6 +913,24 @@ pub fn bind_tcp(bind: &str) -> Result<TcpListener> {
     Ok(listener)
 }
 
+/// How long an accept loop rests after an error that the next attempt would
+/// meet again.
+const ACCEPT_ERROR_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Keeps an accept loop from spinning. When the process is out of file
+/// descriptors, `accept` fails at once and leaves the connection in the
+/// backlog, so retrying immediately takes a whole core and logs an error each
+/// time. An error of the one connection is consumed with it and needs no pause.
+async fn pause_after_accept_error(error: &std::io::Error) {
+    use std::io::ErrorKind;
+    if !matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+    ) {
+        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+    }
+}
+
 /// Accepts TCP connections on `listener` (from [`bind_tcp`]), streaming
 /// frames to the supplied channel.
 pub async fn serve_tcp(listener: TcpListener, tx: mpsc::Sender<InboundPacket>) -> Result<()> {
@@ -931,6 +949,7 @@ pub async fn serve_tcp(listener: TcpListener, tx: mpsc::Sender<InboundPacket>) -
             Err(e) => {
                 error!(%e, "tcp accept error");
                 transport_metrics().on_error(TransportLabel::Tcp, StageLabel::Accept);
+                pause_after_accept_error(&e).await;
                 continue;
             }
         };
@@ -1440,6 +1459,7 @@ pub async fn run_ws_with_policy(
             Ok(pair) => pair,
             Err(e) => {
                 warn!(%e, "ws accept error");
+                pause_after_accept_error(&e).await;
                 continue;
             }
         };
@@ -1531,6 +1551,7 @@ pub async fn run_wss_with_swappable_config_and_policy(
             Ok(pair) => pair,
             Err(e) => {
                 warn!(%e, "wss accept error");
+                pause_after_accept_error(&e).await;
                 continue;
             }
         };
@@ -1687,6 +1708,7 @@ pub async fn run_tls_with_swappable_config(
             Err(e) => {
                 error!(%e, "tls accept error");
                 transport_metrics().on_error(TransportLabel::Tls, StageLabel::Accept);
+                pause_after_accept_error(&e).await;
                 continue;
             }
         };
@@ -2509,6 +2531,24 @@ mod tests {
             "kept on a new config"
         );
         set_ingress_tracked_sources(siphon_ratelimit::DEFAULT_MAX_TRACKED_KEYS);
+    }
+
+    /// Out of file descriptors, `accept` fails until one is free. The clock is
+    /// tokio's, so nothing really waits here.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_accept_loop_rests_unless_only_one_connection_failed() {
+        let rests = |code: i32| async move {
+            let began = tokio::time::Instant::now();
+            pause_after_accept_error(&std::io::Error::from_raw_os_error(code)).await;
+            began.elapsed() >= ACCEPT_ERROR_PAUSE
+        };
+        const EMFILE: i32 = 24;
+        const ENFILE: i32 = 23;
+        assert!(rests(EMFILE).await && rests(ENFILE).await);
+        let began = tokio::time::Instant::now();
+        pause_after_accept_error(&std::io::ErrorKind::ConnectionAborted.into()).await;
+        assert!(began.elapsed().is_zero());
     }
 
     /// A burst of replies needs room: the socket is given the receive
