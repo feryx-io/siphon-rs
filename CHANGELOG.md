@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- siphon-transport: the TCP, TLS, WS and WSS listeners wait half a second after
+  an accept error that would only repeat, such as running out of file
+  descriptors. They retried at once, which took a whole core and wrote some
+  100,000 log lines a second for as long as it lasted.
+
 ## [2026-12-24.1] — workspace release
 
 Crate versions in this release: siphon-transport 0.9.3. Every other crate is
