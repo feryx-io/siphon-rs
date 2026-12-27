@@ -242,7 +242,9 @@ fn extract_top_via_branch(request: &Request) -> Result<SmolStr> {
 
     for part in via.value().split(';') {
         let trimmed = part.trim();
-        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("branch=") {
+        // `trimmed[..7]` would panic inside a multi-byte character, and the peer writes this header.
+        let is_branch = |prefix: &str| prefix.eq_ignore_ascii_case("branch=");
+        if trimmed.get(..7).is_some_and(is_branch) {
             let branch = &trimmed[7..];
             if is_valid_branch(branch) {
                 return Ok(SmolStr::new(branch));

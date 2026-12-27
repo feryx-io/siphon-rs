@@ -1453,7 +1453,10 @@ fn deterministic_counter() -> Option<u64> {
 fn extract_tag_param(value: &SmolStr) -> Option<SmolStr> {
     value.split(';').find_map(|segment| {
         let trimmed = segment.trim();
-        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("tag=") {
+        // `trimmed[..4]` would panic inside a multi-byte character, and the peer writes this header:
+        // `"Zoë" <sip:…>` is enough.
+        let prefix = trimmed.get(..4)?;
+        if prefix.eq_ignore_ascii_case("tag=") {
             Some(SmolStr::new(&trimmed[4..]))
         } else {
             None
@@ -2246,6 +2249,19 @@ mod tests {
 
         let response = result.unwrap();
         assert_eq!(response.code(), 200);
+    }
+
+    #[test]
+    fn a_tag_is_found_after_any_name() {
+        for (value, tag) in [
+            ("\"Zoë\" <sip:zoe@example.com>;tag=a", Some("a")),
+            ("<sip:zoe@example.com>;tagë;TAG=a", Some("a")),
+            ("<sip:zoe@example.com>;ta\u{30c}g=a", None),
+            ("ééé", None),
+        ] {
+            let found = extract_tag_param(&SmolStr::new(value));
+            assert_eq!(found.as_deref(), tag, "{value}");
+        }
     }
 
     #[test]
