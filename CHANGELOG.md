@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- siphon-uas, siphon-proxy: a header parameter that begins with a multi-byte
+  character no longer panics while looking for `tag=` in From or To, or for
+  `branch=` in Via. A From of `"Zoë" <sip:…>` was enough. The same mistake was
+  fixed in siphon-dialog in September.
+
 ## [2026-12-26] — workspace release
 
 Crate versions in this release: siphon-transport 0.9.4. Every other crate is
