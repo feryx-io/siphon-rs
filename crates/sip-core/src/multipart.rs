@@ -12,7 +12,8 @@
 //!
 //! [`MultipartBody`] builds a body and its `Content-Type` value, choosing a
 //! boundary that occurs in no part, and parses one liberally: LF-only line
-//! ends, a preamble and a missing close delimiter are tolerated.
+//! ends, a preamble and a missing close delimiter are tolerated (the last
+//! part then runs to the end of the body).
 //!
 //! # Examples
 //!
@@ -330,20 +331,31 @@ impl MultipartBody {
                 break;
             };
             rest = &rest[line_end + 1..];
-            let Some(next) = find(rest, &delimiter) else {
-                break; // no close delimiter: keep what was complete
-            };
-            let mut part = &rest[..next];
-            // The line break before a delimiter belongs to the delimiter.
+            // No close delimiter: the last part runs to the end of the body.
+            // A SIP body is framed by its Content-Length, so a part that
+            // reaches the end was sent whole, not cut short; a phone that
+            // leaves off `--boundary--` still means its last part (often
+            // the PIDF-LO of an emergency call).
+            let next = find(rest, &delimiter);
+            let mut part = &rest[..next.unwrap_or(rest.len())];
+            // The line break before a delimiter belongs to the delimiter;
+            // at the end of an unclosed body it is the one the sender left
+            // there for it.
             if part.ends_with(b"\r\n") {
                 part = &part[..part.len() - 2];
             } else if part.ends_with(b"\n") {
                 part = &part[..part.len() - 1];
             }
+            if next.is_none() && part.iter().all(|b| b.is_ascii_whitespace()) {
+                break; // nothing after the last delimiter line
+            }
             if parts.len() >= MAX_PARTS {
                 return Err(MultipartError::TooManyParts);
             }
             parts.push(parse_part(part));
+            let Some(next) = next else {
+                break;
+            };
             rest = &rest[next + delimiter.len()..];
         }
         if parts.is_empty() {
@@ -560,14 +572,41 @@ mod tests {
         assert_eq!(parsed.parts()[0].body(), b"v=0");
         assert_eq!(parsed.parts()[1].media_type(), "text/plain");
         assert_eq!(parsed.parts()[1].body(), b"hello");
-        // No close delimiter: complete parts are kept.
-        let cut = b"--b\r\nContent-Type: application/sdp\r\n\r\nv=0\r\n--b\r\nContent-Type: text/plain\r\n\r\ntrunc";
+        // No close delimiter: the last part runs to the end of the body.
+        let open = b"--b\r\nContent-Type: application/sdp\r\n\r\nv=0\r\n--b\r\nContent-Type: text/plain\r\n\r\nlast";
+        let parsed = MultipartBody::parse("multipart/mixed;boundary=b", open).unwrap();
+        assert_eq!(parsed.parts().len(), 2);
+        assert_eq!(parsed.parts()[1].body(), b"last");
+        // Nothing after the last delimiter line is no part.
+        let empty = b"--b\r\nContent-Type: application/sdp\r\n\r\nv=0\r\n--b\r\n\r\n";
+        let parsed = MultipartBody::parse("multipart/mixed;boundary=b", empty).unwrap();
+        assert_eq!(parsed.parts().len(), 1);
+    }
+
+    /// A phone that sends SDP and its PIDF-LO without the close delimiter
+    /// still has its location read (FCP issue #625: the location was lost,
+    /// and an emergency call went out on the site's).
+    #[test]
+    fn an_unclosed_body_keeps_its_last_part() {
+        let pidf = "<?xml version=\"1.0\"?>\r\n<presence entity=\"pres:alice@example.com\"/>";
+        let body = format!(
+            "--loc\r\nContent-Type: application/sdp\r\n\r\n{SDP}\r\n\
+             --loc\r\nContent-Type: application/pidf+xml\r\nContent-ID: <alice@example.com>\r\n\r\n{pidf}\r\n"
+        );
+        let parsed = MultipartBody::parse("multipart/mixed;boundary=loc", body.as_bytes()).unwrap();
+        assert_eq!(parsed.parts().len(), 2);
+        let location = parsed.part_by_content_id("alice@example.com").unwrap();
+        assert_eq!(location.media_type(), "application/pidf+xml");
+        assert_eq!(location.body(), pidf.as_bytes());
+        // Written again, it is closed and parses to the same parts.
+        let again = MultipartBody::parse(&parsed.content_type(), &parsed.to_bytes()).unwrap();
+        assert_eq!(again.parts().len(), 2);
         assert_eq!(
-            MultipartBody::parse("multipart/mixed;boundary=b", cut)
+            again
+                .part_by_content_id("alice@example.com")
                 .unwrap()
-                .parts()
-                .len(),
-            1
+                .body(),
+            pidf.as_bytes()
         );
     }
 
