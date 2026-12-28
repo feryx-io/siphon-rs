@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-29] — workspace release
+
+Crate versions in this release: siphon-transport 0.9.5. Every other crate
+is unchanged: siphon-core 0.7.10, siphon-parse 0.4.0, siphon-transaction
+0.11.0, siphon-dns 0.3.0, siphon-dialog 0.4.0, siphon-auth 0.5.0,
+siphon-registrar 0.4.0, siphon-identity 0.3.0, siphon-sdp 0.3.3, siphon-uac
+0.12.0, siphon-uas 0.8.1, siphon-proxy 0.4.1, siphon-observe 0.3.0,
+siphon-ratelimit 0.4.1, siphon-testkit 0.1.1, siphon-hep 0.1.0, siphond 0.7.6.
+
+**Breaking changes:** none.
+
+### Fixed
+
+- siphon-transport: a double-CRLF ping on an inbound TCP or TLS connection
+  is answered at once with a single-CRLF pong on the same connection, as
+  RFC 5626 §4.4.1 requires. It was read and dropped, so a client using
+  outbound keepalives took the missing pong as a dead flow and re-registered
+  or dropped its flow at every keepalive (FCP #627). A ping split across
+  reads is answered once whole; a single CRLF (a pong to the server's own
+  ping, or a stray line break) gets no answer.
+
 ## [2026-12-28] — workspace release
 
 Crate versions in this release: siphon-core 0.7.10. Every other crate is

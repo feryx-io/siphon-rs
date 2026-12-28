@@ -170,6 +170,21 @@ static STREAM_KEEPALIVE_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// tolerated.
 const CRLF_KEEPALIVE_PING: &[u8] = b"\r\n\r\n";
 
+/// The answer to a peer's double-CRLF ping on a stream: a single CRLF,
+/// written at once on the same connection (RFC 5626 §4.4.1). A client
+/// using outbound keepalives takes a missing pong as a dead flow, so it
+/// would otherwise re-register or drop its flow at every keepalive.
+const CRLF_KEEPALIVE_PONG: &[u8] = b"\r\n";
+
+/// Answer each ping the framer found with a pong. `try_send` so a wedged
+/// writer can never stall reads; a pong lost to a full queue is answered
+/// by the next ping.
+fn send_pongs(writer_tx: &mpsc::Sender<Bytes>, pings: usize) {
+    for _ in 0..pings {
+        let _ = writer_tx.try_send(Bytes::from_static(CRLF_KEEPALIVE_PONG));
+    }
+}
+
 /// Set the interval (in seconds) for server-side CRLF keepalives on
 /// **established** inbound stream (TCP/TLS) connections. Call once at
 /// startup, before listeners accept. `0` (the default) disables them.
@@ -2007,8 +2022,9 @@ async fn spawn_tls_session(
                 transport_metrics().on_packet_received(TransportLabel::Tls);
 
                 // Try to extract complete SIP messages
-                match drain_sip_frames(&mut buf) {
-                    Ok(frames) => {
+                match drain_sip_frames_and_pings(&mut buf) {
+                    Ok((frames, pings)) => {
+                        send_pongs(&writer_tx, pings);
                         // First complete message ⇒ a real SIP speaker; switch
                         // off the Slowloris window to the established timeout.
                         if !frames.is_empty() {
@@ -2217,8 +2233,9 @@ async fn spawn_stream_session<S>(
                 transport_metrics().on_packet_received(transport.into());
 
                 // Try to extract complete SIP messages
-                match drain_sip_frames(&mut buf) {
-                    Ok(frames) => {
+                match drain_sip_frames_and_pings(&mut buf) {
+                    Ok((frames, pings)) => {
+                        send_pongs(&writer_tx, pings);
                         // First complete message ⇒ a real SIP speaker; switch
                         // off the Slowloris window to the established timeout.
                         if !frames.is_empty() {
@@ -2304,11 +2321,18 @@ async fn spawn_stream_session<S>(
 /// Enforces MAX_HEADER_SIZE and MAX_BODY_SIZE limits to prevent memory exhaustion attacks.
 /// Returns an error if limits are exceeded, causing the connection to be closed.
 pub(crate) fn drain_sip_frames(buf: &mut BytesMut) -> Result<Vec<Bytes>> {
+    drain_sip_frames_and_pings(buf).map(|(frames, _)| frames)
+}
+
+/// [`drain_sip_frames`], also counting the RFC 5626 double-CRLF pings
+/// between messages, each of which the caller answers with a pong.
+pub(crate) fn drain_sip_frames_and_pings(buf: &mut BytesMut) -> Result<(Vec<Bytes>, usize)> {
     let mut frames = Vec::new();
+    let mut pings = 0;
     loop {
         // Handle CRLF keep-alive pings (RFC 5626)
-        consume_leading_crlf(buf);
-        if buf.is_empty() {
+        pings += consume_leading_crlf(buf);
+        if buf.is_empty() || is_partial_ping(buf) {
             break;
         }
 
@@ -2374,11 +2398,25 @@ pub(crate) fn drain_sip_frames(buf: &mut BytesMut) -> Result<Vec<Bytes>> {
 
         frames.push(buf.split_to(needed).freeze());
     }
-    Ok(frames)
+    Ok((frames, pings))
 }
 
-fn consume_leading_crlf(buf: &mut BytesMut) {
+/// Consume the line breaks before a message, returning how many
+/// double-CRLF pings they held. What could be the start of a ping split
+/// across reads (CR, CRLF or CRLF CR ending the buffer) is left for
+/// the next read to finish; a lone CRLF followed by a message is a pong
+/// or stray line break, and goes.
+fn consume_leading_crlf(buf: &mut BytesMut) -> usize {
+    let mut pings = 0;
     loop {
+        if buf.starts_with(b"\r\n\r\n") {
+            buf.advance(4);
+            pings += 1;
+            continue;
+        }
+        if is_partial_ping(buf) {
+            break;
+        }
         if buf.starts_with(b"\r\n") {
             buf.advance(2);
             continue;
@@ -2393,6 +2431,13 @@ fn consume_leading_crlf(buf: &mut BytesMut) {
         }
         break;
     }
+    pings
+}
+
+/// Whether the buffer holds only what may be the first part of a
+/// double-CRLF ping still arriving.
+fn is_partial_ping(buf: &[u8]) -> bool {
+    matches!(buf, b"\r" | b"\r\n" | b"\r\n\r")
 }
 
 fn parse_content_length(headers: &[u8]) -> Result<Option<usize>> {
@@ -2604,10 +2649,51 @@ mod tests {
 
     #[test]
     fn discards_crlf_keepalive() {
-        let mut buf = BytesMut::from(&b"\r\n"[..]);
+        let mut buf = BytesMut::from(&b"\r\n\r\n"[..]);
         let frames = drain_sip_frames(&mut buf).unwrap();
         assert!(frames.is_empty());
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn a_ping_is_counted_for_its_pong() {
+        let msg = b"\r\n\r\nOPTIONS sip:a SIP/2.0\r\nContent-Length: 0\r\n\r\n\r\n\r\n";
+        let mut buf = BytesMut::from(&msg[..]);
+        let (frames, pings) = drain_sip_frames_and_pings(&mut buf).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(pings, 2, "one ping before the message, one after");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn a_ping_split_across_reads_is_counted_once_whole() {
+        for split in 1..4 {
+            let mut buf = BytesMut::from(&b"\r\n\r\n"[..split]);
+            let (frames, pings) = drain_sip_frames_and_pings(&mut buf).unwrap();
+            assert!(frames.is_empty());
+            assert_eq!(pings, 0, "half a ping at {split} is not yet a ping");
+            assert_eq!(buf.len(), split, "kept to finish at {split}");
+            buf.extend_from_slice(&b"\r\n\r\n"[split..]);
+            let (_, pings) = drain_sip_frames_and_pings(&mut buf).unwrap();
+            assert_eq!(pings, 1, "the ping split at {split}");
+            assert!(buf.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_pong_or_stray_line_break_is_no_ping() {
+        // A single CRLF (a pong to our own ping) before a message goes.
+        let msg = b"\r\nOPTIONS sip:a SIP/2.0\r\nContent-Length: 0\r\n\r\n";
+        let mut buf = BytesMut::from(&msg[..]);
+        let (frames, pings) = drain_sip_frames_and_pings(&mut buf).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(pings, 0);
+        assert!(buf.is_empty());
+        // Alone, it waits: it may be half a ping.
+        let mut buf = BytesMut::from(&b"\r\n"[..]);
+        let (_, pings) = drain_sip_frames_and_pings(&mut buf).unwrap();
+        assert_eq!(pings, 0);
+        assert_eq!(buf.as_ref(), b"\r\n");
     }
 
     #[test]
