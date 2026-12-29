@@ -7133,6 +7133,32 @@ mod tests {
         assert_eq!(ctx.server_name(), Some("carrier.invalid"));
     }
 
+    /// Contact parameters survive the Contact being filled in from the
+    /// transport: a SIPREC client's `+sip.src` reaches the server
+    /// (RFC 7866 §6.1.1).
+    #[tokio::test]
+    async fn contact_params_survive_the_contact_being_filled_in() {
+        let dispatcher = Arc::new(CapturingDispatcher::default());
+        let manager = Arc::new(TransactionManager::new(dispatcher.clone()));
+        let uac = auth_test_uac(dispatcher.clone(), manager.clone(), None);
+        let mut extra = Headers::new();
+        extra.push("Require", "siprec").unwrap();
+        let options = InviteOptions {
+            contact_params: Some(";+sip.src".into()),
+            extra_headers: extra,
+            ..InviteOptions::with_sdp(Some("v=0\r\n"))
+        };
+        let _call = uac
+            .invite_with_options("sip:srs@127.0.0.1:5099", options)
+            .await
+            .unwrap();
+        let (_, invite) = wait_for_sent(&dispatcher, |r| r.method() == &Method::Invite).await;
+        let contact = invite.headers().get("Contact").unwrap();
+        assert!(contact.ends_with(">;+sip.src"), "{contact}");
+        assert!(!contact.contains("placeholder"), "{contact}");
+        assert_eq!(invite.headers().get("Require"), Some("siprec"));
+    }
+
     /// The configured certificate name and the destination's own still
     /// come first; a Request-URI naming an IP gives no name.
     #[test]

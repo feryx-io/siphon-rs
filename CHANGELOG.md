@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-29.2] — workspace release
+
+Crate versions in this release: siphon-uac 0.13.0. Every other crate is
+unchanged: siphon-core 0.7.10, siphon-parse 0.4.0, siphon-transport 0.9.5,
+siphon-transaction 0.11.0, siphon-dns 0.3.0, siphon-dialog 0.4.0,
+siphon-auth 0.5.0, siphon-registrar 0.4.0, siphon-identity 0.3.0,
+siphon-sdp 0.3.3, siphon-uas 0.8.1, siphon-proxy 0.4.1, siphon-observe 0.3.0,
+siphon-ratelimit 0.4.1, siphon-testkit 0.1.1, siphon-hep 0.1.0, siphond 0.7.6.
+
+**Breaking changes:** siphon-uac's `InviteOptions` has a new public field,
+`contact_params` (#197), so a struct literal that names every field needs it
+(or `..Default::default()`).
+
+### Added
+
+- siphon-uac: `InviteOptions::contact_params`, header parameters after the
+  Contact's URI (`;+sip.src`, the feature tag a SIPREC recording client
+  must put on its Contact, RFC 7866 §6.1.1). The integrated client keeps
+  them when it fills the Contact in from the transport. Anything that is not
+  `;name` or `;name=value` pairs is refused.
+
 ## [2026-12-29.1] — workspace release
 
 Crate versions in this release: siphon-uac 0.12.1. Every other crate is
