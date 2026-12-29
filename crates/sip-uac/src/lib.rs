@@ -300,6 +300,12 @@ pub struct InviteOptions {
     /// cannot tell apart from another account at the same carrier. Only the
     /// integrated client honours it.
     pub credentials: Option<(String, String)>,
+    /// Header parameters after the Contact's URI, each with its leading
+    /// `;`: feature tags such as `;+sip.src`, which a SIPREC recording
+    /// client must put on its Contact (RFC 7866 §6.1.1, RFC 3840 §9). The
+    /// integrated client keeps them when it fills the Contact in from the
+    /// transport.
+    pub contact_params: Option<String>,
 }
 
 impl InviteOptions {
@@ -1332,6 +1338,18 @@ impl UserAgentClient {
             }
         }
 
+        let contact_params = options.contact_params.as_deref().unwrap_or("");
+        if !contact_params.is_empty()
+            && (!contact_params.starts_with(';')
+                || contact_params
+                    .chars()
+                    .any(|c| matches!(c, '\r' | '\n' | ',' | '<' | '>') || c.is_control()))
+        {
+            return Err(anyhow!(
+                "Contact parameters {contact_params:?} are not `;name` or `;name=value` pairs"
+            ));
+        }
+
         let mut headers = Headers::new();
         let branch = generate_branch();
         headers.push(
@@ -1350,7 +1368,7 @@ impl UserAgentClient {
         headers.push(SmolStr::new("CSeq"), SmolStr::new("1 INVITE"))?;
         headers.push(
             SmolStr::new("Contact"),
-            SmolStr::new(format!("<{}>", self.contact_uri.as_str())),
+            SmolStr::new(format!("<{}>{}", self.contact_uri.as_str(), contact_params)),
         )?;
         headers.push(SmolStr::new("Max-Forwards"), SmolStr::new("70"))?;
         headers.push(SmolStr::new("User-Agent"), self.user_agent.clone())?;
@@ -3923,8 +3941,18 @@ mod tests {
             from: Some(SipUri::parse("sip:+15185550100@example.com").unwrap()),
             destination: None,
             credentials: None,
+            contact_params: Some(";+sip.src".into()),
         };
         let invite = uac.create_invite_with_options(&target, &options).unwrap();
+        assert!(
+            invite
+                .headers()
+                .get("Contact")
+                .unwrap()
+                .ends_with(">;+sip.src"),
+            "{:?}",
+            invite.headers().get("Contact")
+        );
         assert!(invite
             .headers()
             .get("From")
@@ -3959,6 +3987,18 @@ mod tests {
             ..InviteOptions::with_sdp(Some("v=0\r\n"))
         };
         assert!(uac.create_invite_with_options(&target, &clash).is_err());
+
+        // Contact parameters that are not parameters are refused.
+        for bad in ["+sip.src", ";a>,<sip:x@y>", ";a\r\nX: y"] {
+            let options = InviteOptions {
+                contact_params: Some(bad.into()),
+                ..InviteOptions::with_sdp(Some("v=0\r\n"))
+            };
+            assert!(
+                uac.create_invite_with_options(&target, &options).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- siphon-uac: `InviteOptions::contact_params`, header parameters after the
+  Contact's URI (`;+sip.src`, the feature tag a SIPREC recording client
+  must put on its Contact, RFC 7866 §6.1.1). The integrated client keeps
+  them when it fills the Contact in from the transport. Anything that is not
+  `;name` or `;name=value` pairs is refused.
+
+**Breaking:** `InviteOptions` has a new public field, so a struct literal
+that names every field needs `contact_params` (or `..Default::default()`).
+
 ## [2026-12-29.1] — workspace release
 
 Crate versions in this release: siphon-uac 0.12.1. Every other crate is
