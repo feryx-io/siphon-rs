@@ -2571,6 +2571,24 @@ impl IntegratedUAC {
         self.send_non_invite_request(request, dns_target).await
     }
 
+    /// [`Self::send_unsolicited_notify`] down an existing connection: an
+    /// RFC 5626 flow the target registered over (TCP or TLS behind NAT),
+    /// which a new connection to its Contact would not reach.
+    pub async fn send_unsolicited_notify_via_flow(
+        &self,
+        target: &SipUri,
+        event: &str,
+        content_type: &str,
+        body: &str,
+        flow: Flow,
+    ) -> Result<Response> {
+        let helper = self.helper.lock().await;
+        let request = helper.create_unsolicited_notify(target, event, content_type, body);
+        drop(helper);
+        self.send_request_via_flow(request, RequestTarget::Uri(target.clone()), flow)
+            .await
+    }
+
     /// Sends an unsolicited NOTIFY with a custom Subscription-State value.
     ///
     /// Identical to `send_unsolicited_notify` but allows specifying the
@@ -2690,6 +2708,51 @@ impl IntegratedUAC {
         self.auto_fill_headers(&mut request, Some(dns_target.transport()))
             .await;
         self.send_non_invite_request(request, dns_target).await
+    }
+
+    /// [`Self::send_request`] down an existing connection: an RFC 5626 flow
+    /// the target reached us over (TCP or TLS behind NAT), whose Contact
+    /// names a private address or an ephemeral port nothing listens on.
+    ///
+    /// For a request the caller built itself, in a dialog or out of one: a
+    /// NOTIFY inside a subscription the caller keeps without a [`Dialog`],
+    /// or an unsolicited one. Its Via placeholder, as for [`Self::send_request`],
+    /// is rewritten to name the connection's own address. If the
+    /// connection is gone, the request is sent toward the route-set edge as
+    /// [`Self::send_in_dialog_non_invite_via_flow`] does. A 401 or 407 is
+    /// returned to the caller, not answered. INVITE, ACK and CANCEL are
+    /// refused as [`Self::send_request`] refuses them.
+    pub async fn send_request_via_flow(
+        &self,
+        mut request: Request,
+        target: impl Into<RequestTarget>,
+        flow: Flow,
+    ) -> Result<Response> {
+        if matches!(
+            request.method(),
+            Method::Invite | Method::Ack | Method::Cancel
+        ) {
+            return Err(anyhow!(
+                "send_request_via_flow carries non-INVITE requests other than CANCEL; \
+                 use invite_via_flow() or CallHandle::cancel() for {:?}",
+                request.method()
+            ));
+        }
+        let target = target.into();
+        // Resolved only for the Via transport token; routing follows the flow
+        let dns_target = if request_has_to_tag(&request) {
+            self.resolve_target(&target).await?
+        } else {
+            self.resolve_out_of_dialog(&mut request, &target).await?
+        };
+        self.auto_fill_headers_for_flow(
+            &mut request,
+            Some(dns_target.transport()),
+            flow.local_addr,
+        )
+        .await;
+        self.send_non_invite_via_flow(request, &dns_target, &flow)
+            .await
     }
 
     /// Sends an OPTIONS ping for connectivity checks.
@@ -5905,6 +5968,125 @@ mod tests {
     /// the BYE must fail over to dialing the dialog's route-set edge
     /// through the pool instead of dying at Timer B with the caller in
     /// dead air.
+    #[tokio::test]
+    async fn a_request_the_caller_built_rides_the_flow() {
+        let dispatcher = Arc::new(CapturingDispatcher::default());
+        let manager = Arc::new(TransactionManager::new(dispatcher.clone()));
+        let uac = Arc::new(
+            IntegratedUAC::builder()
+                .local_uri("sip:siphon@127.0.0.1")
+                .unwrap()
+                .local_addr("127.0.0.1:5070")
+                .unwrap()
+                .transaction_manager(manager.clone())
+                .resolver(Arc::new(SipResolver::from_system().unwrap()))
+                .dispatcher(dispatcher.clone())
+                .build()
+                .unwrap(),
+        );
+        // A NOTIFY inside a subscription the caller keeps itself, to a phone
+        // behind NAT whose Contact is private. IP literal: no DNS in CI.
+        let target = SipUri::parse("sip:alice@10.8.0.4:5061;transport=tls").unwrap();
+        let mut headers = Headers::new();
+        for (name, value) in [
+            ("Via", "SIP/2.0/UDP placeholder;branch=z9hG4bKsub7"),
+            ("From", "<sip:100@example.com>;tag=ours"),
+            ("To", "<sip:100@example.com>;tag=theirs"),
+            ("Call-ID", "sub-1@phone"),
+            ("CSeq", "7 NOTIFY"),
+            ("Event", "message-summary"),
+            ("Subscription-State", "active;expires=3600"),
+            ("Contact", "<sip:siphon@127.0.0.1:5061;transport=tls>"),
+        ] {
+            headers
+                .push(SmolStr::new(name), SmolStr::new(value))
+                .unwrap();
+        }
+        let request = Request::new(
+            RequestLine::new(Method::Notify, target.clone()),
+            headers,
+            Bytes::new(),
+        )
+        .unwrap();
+        let (flow_tx, _flow_rx) = mpsc::channel::<Bytes>(8);
+        let flow = Flow::new(flow_tx, "198.51.100.7:49152".parse().unwrap())
+            .with_local_addr("127.0.0.1:5061".parse().unwrap());
+
+        let task = {
+            let uac = uac.clone();
+            tokio::spawn(async move {
+                uac.send_request_via_flow(request, RequestTarget::Uri(target), flow)
+                    .await
+            })
+        };
+
+        let request = loop {
+            if let Some((ctx, payload)) = dispatcher.sent.lock().await.first().cloned() {
+                assert!(ctx.stream().is_some(), "the NOTIFY must ride the flow");
+                assert_eq!(ctx.peer(), "198.51.100.7:49152".parse().unwrap());
+                break siphon_parse::parse_request(&payload).expect("valid NOTIFY on the wire");
+            }
+            if task.is_finished() {
+                panic!("nothing was sent: {:?}", task.await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(request.method(), &Method::Notify);
+        assert_eq!(request.headers().get("CSeq"), Some("7 NOTIFY"));
+        assert_eq!(request.headers().get("Event"), Some("message-summary"));
+        let via = request.headers().get("Via").unwrap();
+        assert!(via.starts_with("SIP/2.0/TLS 127.0.0.1:5061;"), "{via}");
+
+        let mut headers = Headers::new();
+        for name in ["Via", "From", "To", "Call-ID", "CSeq"] {
+            headers
+                .push(
+                    SmolStr::new(name),
+                    request.headers().get_smol(name).unwrap().clone(),
+                )
+                .unwrap();
+        }
+        let response = Response::new(
+            StatusLine::new(200, SmolStr::new("OK")).expect("valid status line"),
+            headers,
+            Bytes::new(),
+        )
+        .expect("valid response");
+        manager.receive_response(response).await;
+        let response = task.await.unwrap().expect("the NOTIFY completes on 200");
+        assert_eq!(response.code(), 200);
+    }
+
+    #[tokio::test]
+    async fn send_request_via_flow_refuses_an_invite() {
+        let dispatcher = Arc::new(CapturingDispatcher::default());
+        let manager = Arc::new(TransactionManager::new(dispatcher.clone()));
+        let uac = IntegratedUAC::builder()
+            .local_uri("sip:siphon@127.0.0.1")
+            .unwrap()
+            .local_addr("127.0.0.1:5070")
+            .unwrap()
+            .transaction_manager(manager)
+            .resolver(Arc::new(SipResolver::from_system().unwrap()))
+            .dispatcher(dispatcher.clone())
+            .build()
+            .unwrap();
+        let target = SipUri::parse("sip:alice@10.8.0.4:5061;transport=tls").unwrap();
+        let request = Request::new(
+            RequestLine::new(Method::Invite, target.clone()),
+            Headers::new(),
+            Bytes::new(),
+        )
+        .unwrap();
+        let (flow_tx, _flow_rx) = mpsc::channel::<Bytes>(8);
+        let flow = Flow::new(flow_tx, "198.51.100.7:49152".parse().unwrap());
+        assert!(uac
+            .send_request_via_flow(request, RequestTarget::Uri(target), flow)
+            .await
+            .is_err());
+        assert!(dispatcher.sent.lock().await.is_empty());
+    }
+
     #[tokio::test]
     async fn bye_via_flow_falls_back_to_pool_when_flow_is_dead() {
         let dispatcher = Arc::new(StreamAwareDispatcher::default());

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026-12-29.1] — workspace release
+
+Crate versions in this release: siphon-uac 0.12.1. Every other crate is
+unchanged: siphon-core 0.7.10, siphon-parse 0.4.0, siphon-transport 0.9.5,
+siphon-transaction 0.11.0, siphon-dns 0.3.0, siphon-dialog 0.4.0,
+siphon-auth 0.5.0, siphon-registrar 0.4.0, siphon-identity 0.3.0,
+siphon-sdp 0.3.3, siphon-uas 0.8.1, siphon-proxy 0.4.1, siphon-observe 0.3.0,
+siphon-ratelimit 0.4.1, siphon-testkit 0.1.1, siphon-hep 0.1.0, siphond 0.7.6.
+
+**Breaking changes:** none.
+
+### Added
+
+- siphon-uac: `IntegratedUAC::send_request_via_flow`, the flow form of
+  `send_request`, for a non-INVITE request the caller built (a NOTIFY
+  inside a subscription it keeps without a `Dialog`) toward a peer reached
+  over an inbound TCP or TLS connection (RFC 5626). Via names the
+  connection's address; a dead connection falls back to the route-set edge
+  as the other `*_via_flow` sends do. A challenge is returned, not
+  answered.
+- siphon-uac: `IntegratedUAC::send_unsolicited_notify_via_flow`, the flow
+  form of `send_unsolicited_notify`.
+
 ## [2026-12-29] — workspace release
 
 Crate versions in this release: siphon-transport 0.9.5. Every other crate
